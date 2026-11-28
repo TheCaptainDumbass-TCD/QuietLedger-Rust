@@ -1,0 +1,28 @@
+[package]
+name = "quietledger"
+description = "Private personal finance ledger"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
+ql-core = { path = "../ql-core" }
+ql-backup = { path = "../ql-backup" }
+ql-store = { path = "../ql-store" }
+ql-auth = { path = "../ql-auth" }
+ql-import = { path = "../ql-import" }
+ql-quotes = { path = "../ql-quotes" }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+serde = { version = "1", features = ["derive"] }
+zeroize = "1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }

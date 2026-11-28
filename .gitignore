@@ -1,0 +1,13 @@
+target/
+/dist/
+*.db
+*.db-wal
+*.db-shm
+*.qlbk
+!crates/*/tests/fixtures/*.qlbk
+!samples/demo-ledger.qlbk
+*.pem
+*.pdf
+/private/
+crates/ql-ui/dist/
+crates/quietledger/gen/

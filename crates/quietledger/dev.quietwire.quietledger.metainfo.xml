@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.quietwire.quietledger</id>
+  <name>QuietLedger</name>
+  <summary>Private personal finance ledger</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="dev.quietwire">
+    <name>Dennis Ayotte</name>
+  </developer>
+  <developer_name>Dennis Ayotte</developer_name>
+  <update_contact>dennis@thecaptaindumbass.com</update_contact>
+  <description>
+    <p>QuietLedger keeps your debts, bills, savings, investments and precious metals in one encrypted ledger on your own computer. It runs locally with no external server and opens no network port.</p>
+    <ul>
+      <li>Debt payoff plan, with or without rolling cleared payments forward</li>
+      <li>Recurring expenses, savings and an emergency fund view</li>
+      <li>Fidelity positions import and precious metals at your spot prices</li>
+      <li>Encrypted database with an optional security key or authenticator app</li>
+      <li>Opens backups from the QuietLedger Android app, which is still in development with no release date yet. Its source code is on GitHub for anyone who wants to test it.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">quietledger.desktop</launchable>
+  <url type="homepage">https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust</url>
+  <categories>
+    <category>Office</category>
+    <category>Finance</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-11-28"/>
+    <release version="0.1.0" date="2026-11-28"/>
+  </releases>
+</component>
