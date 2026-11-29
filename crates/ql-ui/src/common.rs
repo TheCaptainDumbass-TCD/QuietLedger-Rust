@@ -6,6 +6,14 @@ use ql_core::Frequency;
 use crate::fmt::{money_input, parse_money};
 use crate::Ctx;
 
+/// Shown on every alpha, beta and test build. Stable releases drop it.
+pub const PRE_RELEASE_NOTE: &str = "Pre-release software. This is an unfinished alpha. It may have bugs, change without notice or lose data. It is provided as is, without warranty, and you use it at your own risk. Keep your own backups.";
+
+/// A 0.x version or one with a suffix such as -dev or -beta is not a stable release.
+pub fn is_pre_release(version: &str) -> bool {
+    version.starts_with("0.") || version.contains('-')
+}
+
 #[component]
 pub fn Field(label: &'static str, value: RwSignal<String>, #[prop(optional)] placeholder: &'static str) -> impl IntoView {
     view! {

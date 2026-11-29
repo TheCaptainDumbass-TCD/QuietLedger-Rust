@@ -1,0 +1,16 @@
+[package]
+name = "ql-fido"
+description = "QuietLedger security keys: FIDO2 hmac-secret over USB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+ctap-hid-fido2 = "3.6"
+rand = "0.8"
+thiserror = "2"
+zeroize = "1"

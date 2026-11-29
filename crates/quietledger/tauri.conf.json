@@ -28,6 +28,7 @@
     "linux": {
       "deb": {
         "section": "utils",
+        "depends": ["libudev1"],
         "priority": "optional",
         "desktopTemplate": "quietledger.desktop",
         "files": {

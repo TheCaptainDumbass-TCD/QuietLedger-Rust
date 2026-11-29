@@ -117,7 +117,9 @@ pub struct AuthStatus {
     ledger_exists: bool,
     /// "locked", "code" or "open"
     state: &'static str,
-    needs_security_key: bool,
+    has_security_key: bool,
+    /// A security key opened this session, so a new passphrase needs no old one.
+    unlocked_by_key: bool,
     has_totp: bool,
     recovery_codes_left: usize,
     dev_build: bool,
@@ -138,7 +140,11 @@ pub fn auth_status(state: State<'_, AppState>) -> AuthStatus {
             Session::AwaitingCode { .. } => "code",
             Session::Open { .. } => "open",
         },
-        needs_security_key: vault.as_ref().is_some_and(|v| v.needs_security_key()),
+        has_security_key: vault.as_ref().is_some_and(|v| v.has_security_keys()),
+        unlocked_by_key: match &*s {
+            Session::Open { unlocked, .. } | Session::AwaitingCode { unlocked, .. } => unlocked.by_security_key(),
+            Session::Locked => false,
+        },
         has_totp: vault.as_ref().is_some_and(|v| v.has_totp()),
         recovery_codes_left: vault.as_ref().map_or(0, |v| v.recovery_codes_left()),
         dev_build: cfg!(feature = "dev-unlock"),
@@ -168,10 +174,7 @@ pub async fn unlock(
     remember: Option<bool>,
 ) -> CmdResult<AuthStatus> {
     let vault = Vault::load(&state.vault_path()).map_err(err)?;
-    if vault.needs_security_key() {
-        return Err("This ledger needs a security key, which this build cannot read yet.".into());
-    }
-    let unlocked = vault.unlock(&passphrase, None).map_err(err)?;
+    let unlocked = vault.unlock(&passphrase).map_err(err)?;
     #[cfg(feature = "dev-unlock")]
     if remember == Some(true) {
         use tauri::Manager;
@@ -180,6 +183,11 @@ pub async fn unlock(
     }
     #[cfg(not(feature = "dev-unlock"))]
     let _ = (app, remember);
+    opened(state, vault, unlocked)
+}
+
+/// After the passphrase or a key: ask for the authenticator code if it is on.
+fn opened(state: State<'_, AppState>, vault: Vault, unlocked: ql_auth::Unlocked) -> CmdResult<AuthStatus> {
     if vault.has_totp() {
         *session(&state) = Session::AwaitingCode { vault, unlocked };
     } else {
@@ -189,8 +197,94 @@ pub async fn unlock(
     Ok(auth_status(state))
 }
 
+/// Runs a security key request off the async runtime, since it blocks until
+/// the key is touched or the request times out.
+async fn with_key<T: Send + 'static>(f: impl FnOnce() -> Result<T, ql_fido::FidoError> + Send + 'static) -> CmdResult<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(err)?.map_err(err)
+}
+
+#[tauri::command]
+pub async fn unlock_with_key(state: State<'_, AppState>) -> CmdResult<AuthStatus> {
+    let vault = Vault::load(&state.vault_path()).map_err(err)?;
+    let keys: Vec<(Vec<u8>, [u8; 32])> =
+        vault.security_keys().iter().map(|k| (k.credential_id_bytes(), k.hmac_salt_bytes())).collect();
+    let out = with_key(move || {
+        let enrolled: Vec<_> = keys.iter().map(|(id, salt)| ql_fido::Enrolled { credential_id: id, salt: *salt }).collect();
+        ql_fido::output(&enrolled)
+    })
+    .await?;
+    if !matches!(*session(&state), Session::Locked) {
+        return Ok(auth_status(state));
+    }
+    let unlocked = vault.unlock_with_key(&out.credential_id, &out.secret).map_err(err)?;
+    opened(state, vault, unlocked)
+}
+
+#[derive(Serialize)]
+pub struct KeyInfo {
+    label: String,
+    credential_id: String,
+}
+
+fn key_list(vault: &Vault) -> Vec<KeyInfo> {
+    vault
+        .security_keys()
+        .into_iter()
+        .map(|k| KeyInfo { label: k.label.clone(), credential_id: k.credential_id.clone() })
+        .collect()
+}
+
+#[tauri::command]
+pub fn security_keys(state: State<'_, AppState>) -> CmdResult<Vec<KeyInfo>> {
+    with_vault(&state, |vault, _| Ok(key_list(vault)))
+}
+
+/// Adds the key that is touched. It is touched twice: once to make the
+/// credential and once to read its output, which wraps a copy of the ledger key.
+#[tauri::command]
+pub async fn add_security_key(
+    state: State<'_, AppState>,
+    passphrase: String,
+    label: String,
+    pin: Option<String>,
+) -> CmdResult<Vec<KeyInfo>> {
+    let (vault, exclude) = match &*session(&state) {
+        Session::Open { vault, .. } => {
+            (vault.clone(), vault.security_keys().iter().map(|k| k.credential_id_bytes()).collect::<Vec<_>>())
+        }
+        _ => return Err("The ledger is locked.".into()),
+    };
+    vault.unlock(&passphrase).map_err(err)?;
+    let label = match label.trim() {
+        "" => format!("Security key {}", exclude.len() + 1),
+        name => name.to_string(),
+    };
+    let pin = pin.filter(|p| !p.is_empty()).map(zeroize::Zeroizing::new);
+    let (key, out) = with_key(move || {
+        let ids: Vec<&[u8]> = exclude.iter().map(|id| id.as_slice()).collect();
+        let id = ql_fido::enroll(&ids, pin)?;
+        let key = ql_auth::vault::SecurityKey::new(&label, &id);
+        let out = ql_fido::output(&[ql_fido::Enrolled { credential_id: &id, salt: key.hmac_salt_bytes() }])?;
+        Ok((key, out))
+    })
+    .await?;
+    with_vault(&state, |vault, unlocked| {
+        vault.add_security_key(unlocked, &passphrase, key, &out.secret).map_err(err)?;
+        Ok(key_list(vault))
+    })
+}
+
+#[tauri::command]
+pub fn remove_security_key(state: State<'_, AppState>, credential_id: String) -> CmdResult<Vec<KeyInfo>> {
+    with_vault(&state, |vault, _| {
+        vault.remove_security_key(&credential_id).map_err(err)?;
+        Ok(key_list(vault))
+    })
+}
+
 /// Test builds only: unlocks once per launch with the passphrase in the dev passphrase
-/// file. A release build has no such code and always returns nothing.
+/// file. Once a security key is added it does nothing, so the key unlock gets tested.
+/// A release build has no such code and always returns nothing.
 #[tauri::command]
 pub async fn dev_unlock(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<AuthStatus>> {
     #[cfg(feature = "dev-unlock")]
@@ -200,6 +294,9 @@ pub async fn dev_unlock(app: AppHandle, state: State<'_, AppState>) -> CmdResult
         static TRIED: AtomicBool = AtomicBool::new(false);
         let locked = matches!(*session(&state), Session::Locked);
         if TRIED.swap(true, Ordering::SeqCst) || !locked || !state.vault_path().exists() {
+            return Ok(None);
+        }
+        if Vault::load(&state.vault_path()).is_ok_and(|v| v.has_security_keys()) {
             return Ok(None);
         }
         let path = app.path().app_config_dir().map_err(err)?.join(dev::PASSPHRASE_FILE);
@@ -756,10 +853,7 @@ pub async fn change_passphrase(state: State<'_, AppState>, current: String, new:
     if new != confirm {
         return Err("The two new passphrases do not match.".into());
     }
-    with_vault(&state, |vault, _| {
-        let unlocked = vault.unlock(&current, None).map_err(err)?;
-        vault.change_passphrase(&unlocked, &new, &[]).map_err(err)
-    })
+    with_vault(&state, |vault, unlocked| vault.change_passphrase(unlocked, &current, &new).map_err(err))
 }
 
 fn online_prices(store: &Store) -> CmdResult<Option<bool>> {

@@ -25,6 +25,7 @@ ql-core = { path = "../ql-core" }
 ql-backup = { path = "../ql-backup" }
 ql-store = { path = "../ql-store" }
 ql-auth = { path = "../ql-auth" }
+ql-fido = { path = "../ql-fido" }
 ql-import = { path = "../ql-import" }
 ql-quotes = { path = "../ql-quotes" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

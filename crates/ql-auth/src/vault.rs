@@ -1,10 +1,9 @@
 //! The vault file: the database key, wrapped, plus second factor settings.
 //!
-//! Nothing in it opens the ledger without the passphrase. Each wrap holds
-//! one copy of the database key. With no security key there is one wrap
-//! under the passphrase alone. With security keys enrolled there is one wrap
-//! per key, each needing the passphrase and that key, so a spare key can be
-//! kept somewhere safe.
+//! Each wrap holds one copy of the database key. There is always one wrap
+//! under the passphrase. Each enrolled security key adds a wrap under that
+//! key's hmac-secret output alone, so a touch of the key opens the ledger and
+//! the passphrase stays as the way in when a key is lost.
 
 use std::io::Write;
 use std::path::Path;
@@ -27,6 +26,7 @@ pub const MIN_PASSPHRASE_LENGTH: usize = 10;
 const DB_KEY_AAD: &[u8] = b"quietledger vault v1 database key";
 const TOTP_AAD: &[u8] = b"quietledger vault v1 totp secret";
 const HKDF_INFO: &[u8] = b"quietledger vault v1";
+const KEY_HKDF_INFO: &[u8] = b"quietledger vault v1 security key";
 
 pub type Key = Zeroizing<[u8; 32]>;
 
@@ -36,14 +36,10 @@ pub enum VaultError {
     PassphraseTooShort,
     #[error("That passphrase is not correct.")]
     WrongPassphrase,
-    #[error("This ledger needs its security key. Insert it and try again.")]
-    NeedsSecurityKey,
     #[error("That security key is not enrolled for this ledger.")]
     UnknownSecurityKey,
     #[error("That code is not correct.")]
     WrongCode,
-    #[error("The last security key cannot be removed while it is the only way in. Remove all keys to go back to passphrase only.")]
-    LastSecurityKey,
     #[error("The vault file was made by a newer QuietLedger (format {0}).")]
     TooNew(u32),
     #[error("The vault file is damaged: {0}")]
@@ -124,14 +120,21 @@ pub struct Vault {
     recovery: Vec<StoredCode>,
 }
 
-/// A vault opened with the passphrase (and security key, if any).
+/// A vault opened with the passphrase or a security key.
 pub struct Unlocked {
     database_key: Key,
+    by_security_key: bool,
 }
 
 impl Unlocked {
     pub fn database_key(&self) -> &[u8; 32] {
         &self.database_key
+    }
+
+    /// True when a security key opened the vault, which allows a new passphrase
+    /// without the old one.
+    pub fn by_security_key(&self) -> bool {
+        self.by_security_key
     }
 }
 
@@ -158,13 +161,29 @@ fn stretch(passphrase: &str, salt: &[u8], kdf: KdfParams) -> Result<Key, VaultEr
     Ok(out)
 }
 
-/// The wrapping key: the stretched passphrase, mixed with the security
-/// key's output when there is one.
-fn wrapping_key(stretched: &[u8; 32], hmac_output: Option<&[u8; 32]>) -> Key {
-    let hk = Hkdf::<Sha256>::new(hmac_output.map(|h| h.as_slice()), stretched);
+/// The wrapping key for the passphrase copy.
+fn passphrase_key(stretched: &[u8; 32]) -> Key {
+    let hk = Hkdf::<Sha256>::new(None, stretched);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(HKDF_INFO, out.as_mut()).expect("32 bytes is a valid length");
     out
+}
+
+/// The wrapping key for one security key's copy, from its hmac-secret output.
+fn security_key_key(key: &SecurityKey, output: &[u8; 32]) -> Key {
+    let hk = Hkdf::<Sha256>::new(Some(&key.hmac_salt_bytes()), output);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(KEY_HKDF_INFO, out.as_mut()).expect("32 bytes is a valid length");
+    out
+}
+
+fn database_key_from(plain: &[u8]) -> Result<Key, VaultError> {
+    if plain.len() != 32 {
+        return Err(VaultError::Damaged("database key has the wrong length".into()));
+    }
+    let mut database_key = Zeroizing::new([0u8; 32]);
+    database_key.copy_from_slice(plain);
+    Ok(database_key)
 }
 
 fn seal(key: &[u8; 32], plain: &[u8], aad: &[u8]) -> String {
@@ -200,7 +219,7 @@ impl Vault {
         let stretched = stretch(passphrase, &salt, kdf)?;
         let wrap = Wrap {
             security_key: None,
-            database_key: seal(&wrapping_key(&stretched, None), database_key.as_ref(), DB_KEY_AAD),
+            database_key: seal(&passphrase_key(&stretched), database_key.as_ref(), DB_KEY_AAD),
         };
         let vault = Vault {
             format: FORMAT,
@@ -210,19 +229,19 @@ impl Vault {
             totp: None,
             recovery: Vec::new(),
         };
-        Ok((vault, Unlocked { database_key }))
+        Ok((vault, Unlocked { database_key, by_security_key: false }))
     }
 
     fn salt_bytes(&self) -> Result<Vec<u8>, VaultError> {
         HEXLOWER.decode(self.salt.as_bytes()).map_err(|e| VaultError::Damaged(e.to_string()))
     }
 
-    /// Security keys that can unlock this vault. Empty means passphrase only.
+    /// Security keys that can unlock this vault, besides the passphrase.
     pub fn security_keys(&self) -> Vec<&SecurityKey> {
         self.wraps.iter().filter_map(|w| w.security_key.as_ref()).collect()
     }
 
-    pub fn needs_security_key(&self) -> bool {
+    pub fn has_security_keys(&self) -> bool {
         !self.security_keys().is_empty()
     }
 
@@ -234,31 +253,31 @@ impl Vault {
         self.recovery.len()
     }
 
-    /// Opens the vault. `security` is the enrolled key's credential id and its
-    /// hmac-secret output, required when any key is enrolled.
-    pub fn unlock(&self, passphrase: &str, security: Option<(&str, &[u8; 32])>) -> Result<Unlocked, VaultError> {
+    fn passphrase_wrap(&self) -> Result<&Wrap, VaultError> {
+        self.wraps
+            .iter()
+            .find(|w| w.security_key.is_none())
+            .ok_or_else(|| VaultError::Damaged("no passphrase copy".into()))
+    }
+
+    /// Opens the vault with the passphrase.
+    pub fn unlock(&self, passphrase: &str) -> Result<Unlocked, VaultError> {
         let stretched = stretch(passphrase, &self.salt_bytes()?, self.kdf)?;
-        let wrap = if self.needs_security_key() {
-            let (credential_id, _) = security.ok_or(VaultError::NeedsSecurityKey)?;
-            self.wraps
-                .iter()
-                .find(|w| w.security_key.as_ref().is_some_and(|k| k.credential_id == credential_id))
-                .ok_or(VaultError::UnknownSecurityKey)?
-        } else {
-            &self.wraps[0]
-        };
-        let key = wrapping_key(&stretched, security.filter(|_| self.needs_security_key()).map(|(_, h)| h));
-        let plain = open(&key, &wrap.database_key, DB_KEY_AAD).ok_or(if self.needs_security_key() {
-            VaultError::UnknownSecurityKey
-        } else {
-            VaultError::WrongPassphrase
-        })?;
-        if plain.len() != 32 {
-            return Err(VaultError::Damaged("database key has the wrong length".into()));
-        }
-        let mut database_key = Zeroizing::new([0u8; 32]);
-        database_key.copy_from_slice(&plain);
-        Ok(Unlocked { database_key })
+        let plain = open(&passphrase_key(&stretched), &self.passphrase_wrap()?.database_key, DB_KEY_AAD)
+            .ok_or(VaultError::WrongPassphrase)?;
+        Ok(Unlocked { database_key: database_key_from(&plain)?, by_security_key: false })
+    }
+
+    /// Opens the vault with an enrolled key's credential id and hmac-secret output.
+    pub fn unlock_with_key(&self, credential_id: &[u8], output: &[u8; 32]) -> Result<Unlocked, VaultError> {
+        let (key, wrap) = self
+            .wraps
+            .iter()
+            .find_map(|w| w.security_key.as_ref().filter(|k| k.credential_id_bytes() == credential_id).map(|k| (k, w)))
+            .ok_or(VaultError::UnknownSecurityKey)?;
+        let plain = open(&security_key_key(key, output), &wrap.database_key, DB_KEY_AAD)
+            .ok_or(VaultError::UnknownSecurityKey)?;
+        Ok(Unlocked { database_key: database_key_from(&plain)?, by_security_key: true })
     }
 
     /// Checks the authenticator code, or a recovery code, which is then used up.
@@ -303,85 +322,53 @@ impl Vault {
         shown
     }
 
-    fn rewrap(&mut self, unlocked: &Unlocked, passphrase: &str, keys: Vec<(SecurityKey, [u8; 32])>) -> Result<(), VaultError> {
-        check_length(passphrase)?;
+    /// Sets a new passphrase. The old one is needed unless a security key
+    /// opened the vault. Security keys keep working.
+    pub fn change_passphrase(&mut self, unlocked: &Unlocked, current: &str, new_passphrase: &str) -> Result<(), VaultError> {
+        if !unlocked.by_security_key() {
+            self.confirm_passphrase(unlocked, current)?;
+        }
+        check_length(new_passphrase)?;
         let salt = random::<16>();
-        let stretched = stretch(passphrase, &salt, self.kdf)?;
-        let db = unlocked.database_key();
-        self.wraps = if keys.is_empty() {
-            vec![Wrap { security_key: None, database_key: seal(&wrapping_key(&stretched, None), db, DB_KEY_AAD) }]
-        } else {
-            keys.into_iter()
-                .map(|(k, h)| Wrap { security_key: Some(k), database_key: seal(&wrapping_key(&stretched, Some(&h)), db, DB_KEY_AAD) })
-                .collect()
-        };
+        let stretched = stretch(new_passphrase, &salt, self.kdf)?;
+        let wrap = Wrap { security_key: None, database_key: seal(&passphrase_key(&stretched), unlocked.database_key(), DB_KEY_AAD) };
+        self.wraps.retain(|w| w.security_key.is_some());
+        self.wraps.insert(0, wrap);
         self.salt = HEXLOWER.encode(&salt);
         Ok(())
     }
 
-    /// Changes the passphrase. Every enrolled key must be present, because a
-    /// key's output is needed to rewrap its copy.
-    pub fn change_passphrase(
-        &mut self,
-        unlocked: &Unlocked,
-        new_passphrase: &str,
-        key_outputs: &[(&str, [u8; 32])],
-    ) -> Result<(), VaultError> {
-        let keys = self.keys_with_outputs(key_outputs)?;
-        self.rewrap(unlocked, new_passphrase, keys)
-    }
-
-    fn keys_with_outputs(&self, outputs: &[(&str, [u8; 32])]) -> Result<Vec<(SecurityKey, [u8; 32])>, VaultError> {
-        self.security_keys()
-            .into_iter()
-            .map(|k| {
-                outputs
-                    .iter()
-                    .find(|(id, _)| *id == k.credential_id)
-                    .map(|(_, h)| (k.clone(), *h))
-                    .ok_or(VaultError::NeedsSecurityKey)
-            })
-            .collect()
-    }
-
-    /// Enrolls a security key. Existing keys keep working, with their outputs given again.
+    /// Enrolls a security key. Adding a way in always needs the passphrase.
     pub fn add_security_key(
         &mut self,
         unlocked: &Unlocked,
         passphrase: &str,
         key: SecurityKey,
-        output: [u8; 32],
-        existing_outputs: &[(&str, [u8; 32])],
+        output: &[u8; 32],
     ) -> Result<(), VaultError> {
-        self.unlock_check(passphrase, unlocked)?;
-        let mut keys = self.keys_with_outputs(existing_outputs)?;
-        keys.retain(|(k, _)| k.credential_id != key.credential_id);
-        keys.push((key, output));
-        self.rewrap(unlocked, passphrase, keys)
-    }
-
-    /// Drops one key's copy. The salt is unchanged so other keys still work.
-    pub fn remove_security_key(&mut self, credential_id: &str) -> Result<(), VaultError> {
-        if self.security_keys().len() == 1 {
-            return Err(VaultError::LastSecurityKey);
-        }
-        self.wraps.retain(|w| w.security_key.as_ref().is_none_or(|k| k.credential_id != credential_id));
+        self.confirm_passphrase(unlocked, passphrase)?;
+        let wrap = Wrap {
+            database_key: seal(&security_key_key(&key, output), unlocked.database_key(), DB_KEY_AAD),
+            security_key: Some(key),
+        };
+        let id = wrap.security_key.as_ref().map(|k| k.credential_id.clone());
+        self.wraps.retain(|w| w.security_key.as_ref().map(|k| &k.credential_id) != id.as_ref());
+        self.wraps.push(wrap);
         Ok(())
     }
 
-    /// Back to passphrase only.
-    pub fn remove_all_security_keys(&mut self, unlocked: &Unlocked, passphrase: &str) -> Result<(), VaultError> {
-        self.rewrap(unlocked, passphrase, Vec::new())
+    /// Drops one key's copy. The passphrase and other keys keep working.
+    pub fn remove_security_key(&mut self, credential_id: &str) -> Result<(), VaultError> {
+        let before = self.wraps.len();
+        self.wraps.retain(|w| w.security_key.as_ref().is_none_or(|k| k.credential_id != credential_id));
+        if self.wraps.len() == before {
+            return Err(VaultError::UnknownSecurityKey);
+        }
+        Ok(())
     }
 
-    /// Confirms the passphrase belongs to this vault before a change.
-    fn unlock_check(&self, passphrase: &str, unlocked: &Unlocked) -> Result<(), VaultError> {
-        if self.needs_security_key() {
-            // A key's output is needed to test it; the caller already proved both at unlock.
-            return Ok(());
-        }
-        let again = self.unlock(passphrase, None)?;
-        if again.database_key() != unlocked.database_key() {
+    fn confirm_passphrase(&self, unlocked: &Unlocked, passphrase: &str) -> Result<(), VaultError> {
+        if self.unlock(passphrase)?.database_key() != unlocked.database_key() {
             return Err(VaultError::WrongPassphrase);
         }
         Ok(())
@@ -393,9 +380,7 @@ impl Vault {
         if vault.format > FORMAT {
             return Err(VaultError::TooNew(vault.format));
         }
-        if vault.wraps.is_empty() {
-            return Err(VaultError::Damaged("no wrapped key".into()));
-        }
+        vault.passphrase_wrap()?;
         Ok(vault)
     }
 
@@ -429,27 +414,35 @@ mod tests {
     #[test]
     fn passphrase_only_round_trip() {
         let (vault, first) = Vault::create(PASS, KdfParams::TEST).unwrap();
-        assert!(!vault.needs_security_key());
-        let again = vault.unlock(PASS, None).unwrap();
+        assert!(!vault.has_security_keys());
+        let again = vault.unlock(PASS).unwrap();
         assert_eq!(first.database_key(), again.database_key());
-        assert!(matches!(vault.unlock("wrong horse battery", None), Err(VaultError::WrongPassphrase)));
+        assert!(!again.by_security_key());
+        assert!(matches!(vault.unlock("wrong horse battery"), Err(VaultError::WrongPassphrase)));
         assert!(matches!(Vault::create("short", KdfParams::TEST), Err(VaultError::PassphraseTooShort)));
     }
 
     #[test]
-    fn security_key_is_required_once_enrolled() {
+    fn a_key_opens_it_alone_and_the_passphrase_still_works() {
         let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
         let yubi = SecurityKey::new("YubiKey 5", b"cred-a");
         let output = [42u8; 32];
-        vault.add_security_key(&u, PASS, yubi.clone(), output, &[]).unwrap();
-        assert!(vault.needs_security_key());
-        assert!(matches!(vault.unlock(PASS, None), Err(VaultError::NeedsSecurityKey)));
-        let id = yubi.credential_id.as_str();
-        assert!(matches!(vault.unlock(PASS, Some((id, &[0u8; 32]))), Err(VaultError::UnknownSecurityKey)));
-        assert!(matches!(vault.unlock(PASS, Some(("ffff", &output))), Err(VaultError::UnknownSecurityKey)));
-        assert_eq!(vault.unlock(PASS, Some((id, &output))).unwrap().database_key(), u.database_key());
-        // The passphrase alone no longer opens it, even though the old wrap existed.
-        assert_eq!(vault.wraps.len(), 1);
+        assert!(matches!(
+            vault.add_security_key(&u, "wrong horse battery", yubi.clone(), &output),
+            Err(VaultError::WrongPassphrase)
+        ));
+        assert!(!vault.has_security_keys());
+        vault.add_security_key(&u, PASS, yubi.clone(), &output).unwrap();
+        assert!(vault.has_security_keys());
+        let id = yubi.credential_id_bytes();
+        let id = id.as_slice();
+        let by_key = vault.unlock_with_key(id, &output).unwrap();
+        assert_eq!(by_key.database_key(), u.database_key());
+        assert!(by_key.by_security_key());
+        assert!(matches!(vault.unlock_with_key(id, &[0u8; 32]), Err(VaultError::UnknownSecurityKey)));
+        assert!(matches!(vault.unlock_with_key(b"zz", &output), Err(VaultError::UnknownSecurityKey)));
+        assert_eq!(vault.unlock(PASS).unwrap().database_key(), u.database_key());
+        assert!(matches!(vault.unlock("wrong horse battery"), Err(VaultError::WrongPassphrase)));
     }
 
     #[test]
@@ -457,23 +450,57 @@ mod tests {
         let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
         let a = SecurityKey::new("Main", b"a");
         let b = SecurityKey::new("Spare", b"b");
-        vault.add_security_key(&u, PASS, a.clone(), [1; 32], &[]).unwrap();
-        vault.add_security_key(&u, PASS, b.clone(), [2; 32], &[(&a.credential_id, [1; 32])]).unwrap();
-        assert!(vault.unlock(PASS, Some((&a.credential_id, &[1; 32]))).is_ok());
-        assert!(vault.unlock(PASS, Some((&b.credential_id, &[2; 32]))).is_ok());
+        vault.add_security_key(&u, PASS, a.clone(), &[1; 32]).unwrap();
+        vault.add_security_key(&u, PASS, b.clone(), &[2; 32]).unwrap();
+        assert_eq!(vault.security_keys().len(), 2);
+        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).is_ok());
+        assert!(vault.unlock_with_key(&b.credential_id_bytes(), &[2; 32]).is_ok());
+        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[2; 32]).is_err());
         vault.remove_security_key(&a.credential_id).unwrap();
-        assert!(vault.unlock(PASS, Some((&a.credential_id, &[1; 32]))).is_err());
-        assert!(matches!(vault.remove_security_key(&b.credential_id), Err(VaultError::LastSecurityKey)));
-        vault.remove_all_security_keys(&u, PASS).unwrap();
-        assert!(vault.unlock(PASS, None).is_ok());
+        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).is_err());
+        assert!(vault.unlock_with_key(&b.credential_id_bytes(), &[2; 32]).is_ok());
+        assert!(matches!(vault.remove_security_key(&a.credential_id), Err(VaultError::UnknownSecurityKey)));
+        vault.remove_security_key(&b.credential_id).unwrap();
+        assert!(!vault.has_security_keys());
+        assert!(vault.unlock(PASS).is_ok());
     }
 
     #[test]
-    fn change_passphrase_keeps_the_database_key() {
+    fn adding_the_same_key_again_replaces_it() {
         let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
-        vault.change_passphrase(&u, "a whole new phrase", &[]).unwrap();
-        assert!(vault.unlock(PASS, None).is_err());
-        assert_eq!(vault.unlock("a whole new phrase", None).unwrap().database_key(), u.database_key());
+        let a = SecurityKey::new("Main", b"a");
+        vault.add_security_key(&u, PASS, a.clone(), &[1; 32]).unwrap();
+        let again = SecurityKey::new("Main again", b"a");
+        vault.add_security_key(&u, PASS, again.clone(), &[3; 32]).unwrap();
+        assert_eq!(vault.security_keys().len(), 1);
+        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[3; 32]).is_ok());
+        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).is_err());
+    }
+
+    #[test]
+    fn change_passphrase_keeps_the_database_key_and_the_keys() {
+        let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
+        let a = SecurityKey::new("Main", b"a");
+        vault.add_security_key(&u, PASS, a.clone(), &[1; 32]).unwrap();
+        assert!(matches!(
+            vault.change_passphrase(&u, "wrong horse battery", "a whole new phrase"),
+            Err(VaultError::WrongPassphrase)
+        ));
+        vault.change_passphrase(&u, PASS, "a whole new phrase").unwrap();
+        assert!(vault.unlock(PASS).is_err());
+        assert_eq!(vault.unlock("a whole new phrase").unwrap().database_key(), u.database_key());
+        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).is_ok());
+    }
+
+    #[test]
+    fn a_key_can_reset_a_forgotten_passphrase() {
+        let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
+        let a = SecurityKey::new("Main", b"a");
+        vault.add_security_key(&u, PASS, a.clone(), &[1; 32]).unwrap();
+        let by_key = vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).unwrap();
+        vault.change_passphrase(&by_key, "", "a whole new phrase").unwrap();
+        assert_eq!(vault.unlock("a whole new phrase").unwrap().database_key(), u.database_key());
+        assert!(matches!(vault.change_passphrase(&by_key, "", "short"), Err(VaultError::PassphraseTooShort)));
     }
 
     #[test]
@@ -508,7 +535,7 @@ mod tests {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains(&HEXLOWER.encode(u.database_key())));
-        assert_eq!(Vault::load(&path).unwrap().unlock(PASS, None).unwrap().database_key(), u.database_key());
+        assert_eq!(Vault::load(&path).unwrap().unlock(PASS).unwrap().database_key(), u.database_key());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

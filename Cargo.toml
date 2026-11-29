@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-default-members = ["crates/ql-core", "crates/ql-backup", "crates/ql-store", "crates/ql-auth", "crates/ql-import", "crates/ql-quotes", "crates/quietledger"]
+default-members = ["crates/ql-core", "crates/ql-backup", "crates/ql-store", "crates/ql-auth", "crates/ql-fido", "crates/ql-import", "crates/ql-quotes", "crates/quietledger"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.82"
 authors = ["Dennis Ayotte <dennis@thecaptaindumbass.com>"]

@@ -1,8 +1,8 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::api::{self, AppInfo, TotpSetup};
-use crate::common::Modal;
+use crate::api::{self, AppInfo, KeyInfo, TotpSetup};
+use crate::common::{is_pre_release, Field, Modal, PRE_RELEASE_NOTE};
 use crate::Ctx;
 
 const MIN_PASSPHRASE: usize = 10;
@@ -19,6 +19,45 @@ pub fn Settings() -> impl IntoView {
     let new = RwSignal::new(String::new());
     let confirm = RwSignal::new(String::new());
     let has_totp = move || ctx.auth.with(|a| a.has_totp);
+    let by_key = move || ctx.auth.with(|a| a.unlocked_by_key);
+    let keys = RwSignal::new(Vec::<KeyInfo>::new());
+    let key_label = RwSignal::new(String::new());
+    let key_pass = RwSignal::new(String::new());
+    let key_pin = RwSignal::new(String::new());
+    spawn_local(async move {
+        if let Ok(list) = api::security_keys().await {
+            keys.set(list);
+        }
+    });
+    let add_key = move |_| {
+        let fut = api::add_security_key(key_pass.get_untracked(), key_label.get_untracked(), key_pin.get_untracked());
+        ctx.run("Touch your security key when it blinks. It needs two touches.", fut, move |list| {
+            let spare = list.len() == 1;
+            keys.set(list);
+            key_label.set(String::new());
+            key_pass.set(String::new());
+            key_pin.set(String::new());
+            ctx.reload_auth();
+            ctx.notice.set(Some(if spare {
+                "Security key added. Add a second key as a spare and keep it somewhere safe.".into()
+            } else {
+                "Security key added.".into()
+            }));
+        });
+    };
+    let remove_key = move |id: String| {
+        ctx.run("Removing the key", api::remove_security_key(id), move |list| {
+            keys.set(list);
+            ctx.reload_auth();
+        });
+    };
+    let key_reason = move || {
+        if key_pass.get().is_empty() {
+            Some("Enter your passphrase first.".to_string())
+        } else {
+            None
+        }
+    };
     let online = move || ctx.data.with(|d| d.as_ref().and_then(|d| d.online_prices));
 
     let begin = move |_| {
@@ -56,7 +95,7 @@ pub fn Settings() -> impl IntoView {
         });
     };
     let pass_reason = move || {
-        if current.get().is_empty() {
+        if current.get().is_empty() && !by_key() {
             Some("Enter your current passphrase.".to_string())
         } else if new.get().chars().count() < MIN_PASSPHRASE {
             Some(format!("Use at least {MIN_PASSPHRASE} characters."))
@@ -97,12 +136,36 @@ pub fn Settings() -> impl IntoView {
             </div>
             <div class="card">
                 <h2>"Security key"</h2>
-                <p class="muted small">"A YubiKey or other FIDO2 key will be able to help unlock the ledger, so the passphrase alone is not enough."</p>
-                <button class="btn" disabled title="Security keys are coming in a later version.">"Add security key"</button>
+                <p class="muted small">"Unlock with a touch of a YubiKey or other FIDO2 key instead of typing the passphrase. The authenticator code is still asked for if it is on. The passphrase keeps working if a key is lost, so add a second key as a spare."</p>
+                <p class="notice small">"If you forget the passphrase and lose every key, only a restore from your own backup gets your data back."</p>
+                <Show when=move || !keys.with(|k| k.is_empty())>
+                    <table class="table">
+                        <For each=move || keys.get() key=|k| (k.credential_id.clone(), k.label.clone()) let:k>
+                            <tr>
+                                <td>{k.label.clone()}</td>
+                                <td class="right">
+                                    <button class="btn small danger" disabled=move || ctx.busy.get().is_some()
+                                        on:click={let id = k.credential_id.clone(); move |_| remove_key(id.clone())}>"Remove"</button>
+                                </td>
+                            </tr>
+                        </For>
+                    </table>
+                </Show>
+                <Field label="Name" value=key_label placeholder="YubiKey 5" />
+                <input class="input" type="password" placeholder="Your passphrase" prop:value=move || key_pass.get() on:input=move |ev| key_pass.set(event_target_value(&ev)) />
+                <input class="input" type="password" placeholder="Key PIN, if your key has one" prop:value=move || key_pin.get() on:input=move |ev| key_pin.set(event_target_value(&ev)) />
+                <div class="toolbar">
+                    <button class="btn primary" on:click=add_key disabled=move || key_reason().is_some() || ctx.busy.get().is_some()
+                        title=move || key_reason().unwrap_or_default()>"Add security key"</button>
+                </div>
             </div>
             <div class="card">
                 <h2>"Change passphrase"</h2>
-                <input class="input" type="password" placeholder="Current passphrase" prop:value=move || current.get() on:input=move |ev| current.set(event_target_value(&ev)) />
+                <Show when=by_key fallback=move || view! {
+                    <input class="input" type="password" placeholder="Current passphrase" prop:value=move || current.get() on:input=move |ev| current.set(event_target_value(&ev)) />
+                }>
+                    <p class="muted small">"You unlocked with your security key, so the current passphrase is not needed."</p>
+                </Show>
                 <input class="input" type="password" placeholder="New passphrase" prop:value=move || new.get() on:input=move |ev| new.set(event_target_value(&ev)) />
                 <input class="input" type="password" placeholder="Type it again" prop:value=move || confirm.get() on:input=move |ev| confirm.set(event_target_value(&ev)) />
                 <div class="toolbar">
@@ -136,6 +199,9 @@ pub fn Settings() -> impl IntoView {
                     <button class="btn" on:click=move |_| ctx.run("Opening the browser", api::open_source_page(), |_| ())>"Open on GitHub"</button>
                 </div>
                 <p class="muted small">"QuietLedger connects to nothing unless online prices are on. Your data stays in the data folder, encrypted."</p>
+                <Show when=move || info.with(|i| is_pre_release(&i.version))>
+                    <p class="notice small">{PRE_RELEASE_NOTE}</p>
+                </Show>
             </div>
         </div>
         {move || setup.get().map(|s| view! {

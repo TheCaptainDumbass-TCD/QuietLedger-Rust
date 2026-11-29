@@ -4,6 +4,14 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 0.2.2
+
+- Unlock with a YubiKey or other FIDO2 security key. Add it in Settings with your passphrase and the key's PIN, then a touch opens the ledger with no passphrase. The authenticator code is still asked for when it is on
+- Use my passphrase instead on the unlock screen for when the key is not with you
+- After unlocking with a key you can set a new passphrase without the old one. Add a second key as a spare, and remove keys you no longer use
+- The create ledger screen warns that a forgotten passphrase with no security key can only be recovered from your own backup, and shows a pre-release note on test and alpha builds
+- Test builds always start on the key screen once a key is added
+
 ## 0.2.1
 
 - Opens the phone's automatic sealed backups after you choose the server's private key file. The key is read only to open the backup and is not saved

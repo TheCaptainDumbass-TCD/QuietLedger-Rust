@@ -20,7 +20,10 @@ pub struct AppInfo {
 pub struct AuthStatus {
     pub ledger_exists: bool,
     pub state: String,
-    pub needs_security_key: bool,
+    #[serde(default)]
+    pub has_security_key: bool,
+    #[serde(default)]
+    pub unlocked_by_key: bool,
     pub has_totp: bool,
     pub recovery_codes_left: usize,
     #[serde(default)]
@@ -109,6 +112,24 @@ pub async fn create_ledger(passphrase: String, confirm: String) -> Result<(), St
     invoke("create_ledger", json!({ "passphrase": passphrase, "confirm": confirm })).await
 }
 pub async fn dev_unlock() -> Result<Option<AuthStatus>, String> { invoke("dev_unlock", NoArgs {}).await }
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct KeyInfo {
+    pub label: String,
+    pub credential_id: String,
+}
+
+pub async fn unlock_with_key() -> Result<AuthStatus, String> {
+    invoke("unlock_with_key", NoArgs {}).await
+}
+pub async fn security_keys() -> Result<Vec<KeyInfo>, String> {
+    invoke("security_keys", NoArgs {}).await
+}
+pub async fn add_security_key(passphrase: String, label: String, pin: String) -> Result<Vec<KeyInfo>, String> {
+    invoke("add_security_key", json!({ "passphrase": passphrase, "label": label, "pin": pin })).await
+}
+pub async fn remove_security_key(credential_id: String) -> Result<Vec<KeyInfo>, String> {
+    invoke("remove_security_key", json!({ "credentialId": credential_id })).await
+}
 pub async fn unlock(passphrase: String, remember: bool) -> Result<AuthStatus, String> {
     invoke("unlock", json!({ "passphrase": passphrase, "remember": remember })).await
 }

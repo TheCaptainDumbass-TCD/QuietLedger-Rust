@@ -136,7 +136,7 @@ fn App() -> impl IntoView {
         if let Ok(a) = api::auth_status().await {
             ctx.auth.set(a);
         }
-        if ctx.auth.with_untracked(|a| a.dev_build && a.ledger_exists && a.state == "locked") {
+        if ctx.auth.with_untracked(|a| a.dev_build && a.ledger_exists && a.state == "locked" && !a.has_security_key) {
             match api::dev_unlock().await {
                 Ok(Some(a)) => ctx.auth.set(a),
                 Ok(None) => {}
