@@ -2,9 +2,11 @@
 
 Personal finance desktop app for Debian 13, Ubuntu 24.04 or newer and Windows 11. It runs entirely on your own machine with no external server.
 
+Website: [thecaptaindumbass.com/quietledger](https://thecaptaindumbass.com/quietledger/)
+
 ## Status
 
-Version 1.1.0. Tested on Kubuntu 26.04 and Windows 11, and checked to install and start on Debian 13 and Ubuntu 24.04.
+Version 1.1.1. Tested on Kubuntu 26.04 and Windows 11, and checked to install and start on Debian 13 and Ubuntu 24.04.
 
 QuietLedger is provided as is, without warranty, under the GPL. Keep your own backups.
 

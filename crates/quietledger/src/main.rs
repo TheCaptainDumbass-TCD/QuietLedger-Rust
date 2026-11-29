@@ -74,6 +74,7 @@ fn main() {
             commands::change_passphrase,
             commands::copy_recovery_codes,
             commands::open_source_page,
+            commands::open_website,
             commands::save_recovery_codes,
             commands::set_online_prices,
             commands::refresh_metal_prices,

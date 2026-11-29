@@ -4,6 +4,15 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 1.1.1
+
+Security update and a website link.
+
+- The encrypted database library is updated to SQLCipher 4.20.0 with SQLite 3.54.1, which fixes CVE-2026-119375
+- About in Settings has an Open the website button next to Open on GitHub
+- GitHub checks the code with CodeQL on every change
+- A test checks that a ledger made by 1.1.0 still opens
+
 ## 1.1.0
 
 QuietLedger for Windows 11, with the same features as the Debian version.

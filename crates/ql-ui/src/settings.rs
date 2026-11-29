@@ -199,9 +199,11 @@ pub fn Settings() -> impl IntoView {
                     <tr><td>"Data folder"</td><td class="mono small">{move || info.get().data_dir}</td></tr>
                     <tr><td>"License"</td><td>"GPL-3.0-or-later"</td></tr>
                     <tr><td>"Source code"</td><td class="mono small">{move || info.get().source}</td></tr>
+                    <tr><td>"Website"</td><td class="mono small">{move || info.get().website}</td></tr>
                 </table>
                 <div class="toolbar">
                     <button class="btn" on:click=move |_| ctx.run("Opening the browser", api::open_source_page(), |_| ())>"Open on GitHub"</button>
+                    <button class="btn" on:click=move |_| ctx.run("Opening the browser", api::open_website(), |_| ())>"Open the website"</button>
                 </div>
                 <p class="muted small">"QuietLedger connects to nothing unless online prices are on. Your data stays in the data folder, encrypted."</p>
                 <Show when=move || info.with(|i| is_pre_release(&i.version))>

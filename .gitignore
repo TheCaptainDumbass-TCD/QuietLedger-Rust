@@ -5,6 +5,7 @@ target/
 *.db-shm
 *.qlbk
 !crates/*/tests/fixtures/*.qlbk
+!crates/*/tests/fixtures/*.db
 !samples/demo-ledger.qlbk
 *.pem
 *.pdf

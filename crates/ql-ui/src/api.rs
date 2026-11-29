@@ -14,6 +14,7 @@ pub struct AppInfo {
     pub data_dir: String,
     #[serde(default)]
     pub source: String,
+    pub website: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -107,6 +108,7 @@ pub struct TotpSetup {
 
 pub async fn app_info() -> Result<AppInfo, String> { invoke("app_info", NoArgs {}).await }
 pub async fn open_source_page() -> Result<(), String> { invoke("open_source_page", NoArgs {}).await }
+pub async fn open_website() -> Result<(), String> { invoke("open_website", NoArgs {}).await }
 pub async fn auth_status() -> Result<AuthStatus, String> { invoke("auth_status", NoArgs {}).await }
 pub async fn create_ledger(passphrase: String, confirm: String) -> Result<(), String> {
     invoke("create_ledger", json!({ "passphrase": passphrase, "confirm": confirm })).await

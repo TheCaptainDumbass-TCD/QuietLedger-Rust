@@ -89,11 +89,13 @@ fn with_vault<T>(
 }
 
 const SOURCE_URL: &str = "https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust";
+const WEBSITE_URL: &str = "https://thecaptaindumbass.com/quietledger/";
 
 #[derive(Serialize)]
 pub struct AppInfo {
     name: &'static str,
     source: &'static str,
+    website: &'static str,
     version: &'static str,
     commit: &'static str,
     platform: String,
@@ -105,6 +107,7 @@ pub fn app_info(state: State<'_, AppState>) -> AppInfo {
     AppInfo {
         name: "QuietLedger",
         source: SOURCE_URL,
+        website: WEBSITE_URL,
         version: env!("CARGO_PKG_VERSION"),
         commit: env!("QL_BUILD_COMMIT"),
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -623,6 +626,14 @@ pub fn delete_holdings_account(state: State<'_, AppState>, account: String) -> C
 pub fn open_source_page(app: AppHandle) -> CmdResult<()> {
     use tauri_plugin_opener::OpenerExt;
     app.opener().open_url(SOURCE_URL, None::<&str>).map_err(err)
+}
+
+/// Opens the QuietLedger website in the default browser. The address is fixed, so the
+/// screen cannot ask for any other.
+#[tauri::command]
+pub fn open_website(app: AppHandle) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(WEBSITE_URL, None::<&str>).map_err(err)
 }
 
 fn pick(app: &AppHandle, title: &str, name: &str, ext: &[&str]) -> CmdResult<Option<PathBuf>> {
