@@ -24,6 +24,7 @@ pub fn Settings() -> impl IntoView {
     let key_label = RwSignal::new(String::new());
     let key_pass = RwSignal::new(String::new());
     let key_pin = RwSignal::new(String::new());
+    let on_windows = move || info.with(|i| i.platform.starts_with("windows"));
     spawn_local(async move {
         if let Ok(list) = api::security_keys().await {
             keys.set(list);
@@ -153,7 +154,11 @@ pub fn Settings() -> impl IntoView {
                 </Show>
                 <Field label="Name" value=key_label placeholder="YubiKey 5" />
                 <input class="input" type="password" placeholder="Your passphrase" prop:value=move || key_pass.get() on:input=move |ev| key_pass.set(event_target_value(&ev)) />
-                <input class="input" type="password" placeholder="Key PIN, if your key has one" prop:value=move || key_pin.get() on:input=move |ev| key_pin.set(event_target_value(&ev)) />
+                <Show when=move || !on_windows() fallback=|| view! {
+                    <p class="muted small">"Windows shows its own window for the touch, and asks for the key's PIN there if your key has one."</p>
+                }>
+                    <input class="input" type="password" placeholder="Key PIN, if your key has one" prop:value=move || key_pin.get() on:input=move |ev| key_pin.set(event_target_value(&ev)) />
+                </Show>
                 <div class="toolbar">
                     <button class="btn primary" on:click=add_key disabled=move || key_reason().is_some() || ctx.busy.get().is_some()
                         title=move || key_reason().unwrap_or_default()>"Add security key"</button>

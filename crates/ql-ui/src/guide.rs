@@ -19,7 +19,7 @@ const START: &[&str] = &[
 
 const UNLOCK: &[&str] = &[
     "Passphrase: with no security key added, type the passphrase and click Unlock.",
-    "Security key: add a YubiKey or other FIDO2 key in Settings with your passphrase and the key's PIN, then touch it twice when it blinks. After that the app asks only for a touch when it opens.",
+    "Security key: add a YubiKey or other FIDO2 key in Settings with your passphrase and the key's PIN, then touch it twice when it blinks. On Windows, Windows shows its own window for the touch and asks for the key's PIN there. After that the app asks only for a touch when it opens.",
     "Spare key: add a second key the same way and keep it somewhere safe. Either key opens the ledger. Only one key can be plugged in while you add one.",
     "Use my passphrase instead: on the unlock screen, for when the key is not with you. The passphrase always keeps working.",
     "Forgot the passphrase: unlock with your key, then set a new one in Settings under Change passphrase. The old one is not needed after a key unlock.",
