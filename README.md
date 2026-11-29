@@ -1,23 +1,37 @@
 # QuietLedger
 
-Personal finance desktop app for Debian 13 and Ubuntu 24.04 or newer. It runs entirely on your own machine with no external server. Windows support is planned.
+Personal finance desktop app for Debian 13, Ubuntu 24.04 or newer and Windows 11. It runs entirely on your own machine with no external server.
 
 ## Status
 
-Version 1.0.0, the first stable release. Tested on Kubuntu 26.04 and checked to install and start on Debian 13 and Ubuntu 24.04.
+Version 1.1.0. Tested on Kubuntu 26.04 and Windows 11, and checked to install and start on Debian 13 and Ubuntu 24.04.
 
 QuietLedger is provided as is, without warranty, under the GPL. Keep your own backups.
 
 ## Install
 
-Download `quietledger_1.0.0_amd64.deb` and `SHA256SUMS` from the [1.0.0 release](https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust/releases/tag/v1.0.0), then check and install it:
+Download the files from the [1.1.0 release](https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust/releases/tag/v1.1.0). `SHA256SUMS` lists the SHA-256 of every file. If a file does not match, do not install it.
+
+### Debian and Ubuntu
+
+Download `quietledger_1.1.0_amd64.deb` and `SHA256SUMS`, then check and install it:
 
 ```sh
-sha256sum -c SHA256SUMS
-sudo apt install ./quietledger_1.0.0_amd64.deb
+sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./quietledger_1.1.0_amd64.deb
 ```
 
-`sha256sum -c` must print `quietledger_1.0.0_amd64.deb: OK`. If it does not, do not install the file.
+`sha256sum -c` must print `quietledger_1.1.0_amd64.deb: OK`.
+
+### Windows 11
+
+Download `QuietLedger_1.1.0_x64-setup.exe` and `SHA256SUMS`. In PowerShell, print the file's hash and compare it with the line for that file in `SHA256SUMS`:
+
+```powershell
+(Get-FileHash .\QuietLedger_1.1.0_x64-setup.exe).Hash.ToLower()
+```
+
+Then run the setup. It installs for your own user and needs no admin rights. The installers are not code signed yet, so Windows may show "Windows protected your PC". Choose More info, then Run anyway. `QuietLedger_1.1.0_x64_en-US.msi` installs for all users instead and needs admin rights.
 
 ## Features
 
@@ -38,7 +52,7 @@ Working now:
 Planned:
 
 - Precious metals invoice import
-- Windows build
+- Signed Windows installers
 
 ## Screenshots
 

@@ -4,6 +4,15 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 1.1.0
+
+QuietLedger for Windows 11, with the same features as the Debian version.
+
+- Windows setup that installs for your own user with no admin rights, and an MSI that installs for all users
+- Security keys on Windows go through the Windows security key service, so they work without admin rights. Windows shows its own window for the touch and asks for the key's PIN there
+- The installers are built on GitHub Actions and listed in SHA256SUMS with the Debian package
+- The installers are not code signed yet, so Windows may warn about an unknown publisher
+
 ## 1.0.0
 
 First stable release, for Debian and Ubuntu.
