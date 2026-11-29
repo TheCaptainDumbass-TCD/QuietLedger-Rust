@@ -72,7 +72,7 @@ pub enum BackupError {
     TooLarge,
     #[error("That passphrase is not correct, or the file has been altered.")]
     WrongPassphrase,
-    #[error("This backup is sealed for the server key. Open it where that key is kept.")]
+    #[error("This backup is sealed for your server's key. Choose that key file to open it.")]
     NeedsServerKey,
     #[error("This backup is sealed for a different server key.")]
     WrongServerKey,
@@ -289,6 +289,15 @@ pub fn read_sealed(bytes: &[u8], key: &ServerKey) -> Result<Vec<u8>, BackupError
     gunzip(&compressed)
 }
 
+/// Opens either kind of backup: a passphrase backup with its passphrase, a sealed one with the server key.
+pub fn open(bytes: &[u8], passphrase: &str, key: Option<&ServerKey>) -> Result<Vec<u8>, BackupError> {
+    match (kind(bytes)?, key) {
+        (Kind::Passphrase, _) => read_passphrase(bytes, passphrase),
+        (Kind::Sealed, Some(key)) => read_sealed(bytes, key),
+        (Kind::Sealed, None) => Err(BackupError::NeedsServerKey),
+    }
+}
+
 pub fn parse(json: &[u8]) -> Result<BackupFile, BackupError> {
     serde_json::from_slice(json).map_err(|e| BackupError::BadContents(e.to_string()))
 }
@@ -364,5 +373,32 @@ mod tests {
         let mut header = sealed;
         header[20] ^= 1; // inside the wrapped key
         assert!(matches!(read_sealed(&header, &a), Err(BackupError::SealBroken)));
+    }
+
+    #[test]
+    fn open_uses_the_reader_for_each_kind() {
+        let key = ServerKey { private: RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap() };
+        let sealed = seal(JSON, &key.public()).unwrap();
+        assert_eq!(open(&sealed, "", Some(&key)).unwrap(), JSON);
+        assert!(matches!(open(&sealed, "correct horse battery", None), Err(BackupError::NeedsServerKey)));
+        let file = fast(JSON, "correct horse battery");
+        assert_eq!(open(&file, "correct horse battery", Some(&key)).unwrap(), JSON);
+        assert!(matches!(open(&file, "wrong horse battery", Some(&key)), Err(BackupError::WrongPassphrase)));
+        assert!(matches!(open(b"PK\x03\x04", "correct horse battery", Some(&key)), Err(BackupError::NotABackup)));
+    }
+
+    #[test]
+    fn server_key_reads_pkcs8_and_pkcs1_pem() {
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+        let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let id = key_id(&private.to_public_key()).unwrap();
+        let pkcs8 = private.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let pkcs1 = private.to_pkcs1_pem(LineEnding::LF).unwrap();
+        assert!(pkcs8.starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert!(pkcs1.starts_with("-----BEGIN RSA PRIVATE KEY-----"));
+        assert_eq!(ServerKey::from_pem(&pkcs8).unwrap().key_id().unwrap(), id);
+        assert_eq!(ServerKey::from_pem(&pkcs1).unwrap().key_id().unwrap(), id);
+        assert!(matches!(ServerKey::from_pem("not a key"), Err(BackupError::BadKey(_))));
     }
 }

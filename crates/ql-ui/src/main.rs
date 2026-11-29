@@ -136,6 +136,13 @@ fn App() -> impl IntoView {
         if let Ok(a) = api::auth_status().await {
             ctx.auth.set(a);
         }
+        if ctx.auth.with_untracked(|a| a.dev_build && a.ledger_exists && a.state == "locked") {
+            match api::dev_unlock().await {
+                Ok(Some(a)) => ctx.auth.set(a),
+                Ok(None) => {}
+                Err(e) => ctx.error.set(Some(e)),
+            }
+        }
         if let Ok(i) = api::app_info().await {
             info.set(i);
         }
@@ -217,6 +224,9 @@ fn App() -> impl IntoView {
 pub(crate) fn Banners() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     view! {
+        {move || ctx.auth.with(|a| a.dev_build).then(|| view! {
+            <div class="banner busy"><span>"Test build. It unlocks with the dev passphrase file. Release builds always ask for the passphrase."</span></div>
+        })}
         {move || ctx.busy.get().map(|b| view! { <div class="banner busy"><span class="spinner"></span>{b}</div> })}
         {move || ctx.error.get().map(|e| view! {
             <div class="banner bad">

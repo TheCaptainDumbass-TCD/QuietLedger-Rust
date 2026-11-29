@@ -24,6 +24,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -40,6 +41,7 @@ fn main() {
             commands::auth_status,
             commands::create_ledger,
             commands::unlock,
+            commands::dev_unlock,
             commands::verify_code,
             commands::lock,
             commands::snapshot,
@@ -55,6 +57,7 @@ fn main() {
             commands::clear_spot_price,
             commands::delete_holdings_account,
             commands::pick_backup,
+            commands::pick_server_key,
             commands::open_backup,
             commands::commit_restore,
             commands::export_backup,
@@ -66,6 +69,7 @@ fn main() {
             commands::recovery_regenerate,
             commands::change_passphrase,
             commands::copy_recovery_codes,
+            commands::open_source_page,
             commands::save_recovery_codes,
             commands::set_online_prices,
             commands::refresh_metal_prices,

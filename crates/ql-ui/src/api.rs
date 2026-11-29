@@ -12,6 +12,8 @@ pub struct AppInfo {
     pub commit: String,
     pub platform: String,
     pub data_dir: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -21,6 +23,8 @@ pub struct AuthStatus {
     pub needs_security_key: bool,
     pub has_totp: bool,
     pub recovery_codes_left: usize,
+    #[serde(default)]
+    pub dev_build: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -61,6 +65,12 @@ pub struct Snapshot {
     pub online_prices: Option<bool>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct PickedBackup {
+    pub path: String,
+    pub sealed: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct BackupPreview {
     pub app_version: String,
@@ -93,12 +103,14 @@ pub struct TotpSetup {
 }
 
 pub async fn app_info() -> Result<AppInfo, String> { invoke("app_info", NoArgs {}).await }
+pub async fn open_source_page() -> Result<(), String> { invoke("open_source_page", NoArgs {}).await }
 pub async fn auth_status() -> Result<AuthStatus, String> { invoke("auth_status", NoArgs {}).await }
 pub async fn create_ledger(passphrase: String, confirm: String) -> Result<(), String> {
     invoke("create_ledger", json!({ "passphrase": passphrase, "confirm": confirm })).await
 }
-pub async fn unlock(passphrase: String) -> Result<AuthStatus, String> {
-    invoke("unlock", json!({ "passphrase": passphrase })).await
+pub async fn dev_unlock() -> Result<Option<AuthStatus>, String> { invoke("dev_unlock", NoArgs {}).await }
+pub async fn unlock(passphrase: String, remember: bool) -> Result<AuthStatus, String> {
+    invoke("unlock", json!({ "passphrase": passphrase, "remember": remember })).await
 }
 pub async fn verify_code(code: String) -> Result<AuthStatus, String> {
     invoke("verify_code", json!({ "code": code })).await
@@ -128,9 +140,10 @@ pub async fn clear_spot_price(metal: String) -> Result<(), String> {
 pub async fn delete_holdings_account(account: String) -> Result<usize, String> {
     invoke("delete_holdings_account", json!({ "account": account })).await
 }
-pub async fn pick_backup() -> Result<Option<String>, String> { invoke("pick_backup", NoArgs {}).await }
-pub async fn open_backup(path: String, passphrase: String) -> Result<BackupPreview, String> {
-    invoke("open_backup", json!({ "path": path, "passphrase": passphrase })).await
+pub async fn pick_backup() -> Result<Option<PickedBackup>, String> { invoke("pick_backup", NoArgs {}).await }
+pub async fn pick_server_key() -> Result<Option<String>, String> { invoke("pick_server_key", NoArgs {}).await }
+pub async fn open_backup(path: String, passphrase: String, key_path: Option<String>) -> Result<BackupPreview, String> {
+    invoke("open_backup", json!({ "path": path, "passphrase": passphrase, "keyPath": key_path })).await
 }
 pub async fn commit_restore(confirm: String) -> Result<(), String> {
     invoke("commit_restore", json!({ "confirm": confirm })).await

@@ -59,6 +59,16 @@ cd crates/quietledger && cargo tauri build
 
 The package is written to `target/release/bundle/deb/`.
 
+Test builds can skip the passphrase screen. Build them with the script, which turns on the `dev-unlock` feature:
+
+```sh
+./scripts/build-test-deb.sh
+```
+
+Each test build gets its own version, such as `0.2.0-dev.202611281600`, so `sudo apt install` upgrades the last one in place. The next release sorts above every test build and replaces it.
+
+The unlock screen in a test build has a Remember on this test build checkbox, checked by default. After a successful unlock it saves the passphrase to `~/.config/dev.quietwire.quietledger/dev-passphrase` with mode 600 and reads it back. On the next launch the app unlocks from that file. It refuses the file if other users can read it. Delete the file to be asked again. An authenticator code is still asked for. The app shows an amber test build banner. Never release a package built with this feature. Release builds and tags are always built without it.
+
 ## Database
 
 SQLCipher with `user_version` migrations in `crates/ql-store/src/migrations`. Add a new numbered file and list it in `MIGRATIONS`. Never edit a migration that has shipped. QuietLedger refuses a database newer than it understands.

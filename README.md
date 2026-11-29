@@ -4,7 +4,7 @@ Personal finance desktop app for Debian 13 and Ubuntu. It runs entirely on your 
 
 ## Status
 
-Alpha 0.2.0, work in progress. Screens and features will change before 1.0.0.
+Alpha 0.2.1, work in progress. Screens and features will change before 1.0.0.
 
 ## Features
 
@@ -18,7 +18,7 @@ Working now:
 - Optional delayed prices for metals, stocks and funds, only after you allow it
 - Overview with net worth
 - Encrypted database, unlocked with a passphrase and an optional authenticator app. Recovery codes can be copied or saved as a text file
-- Opens passphrase backups from the QuietLedger Android app. The Android app is still in development with no release date yet. Its source code is on [GitHub](https://github.com/TheCaptainDumbass-TCD/QuietLedger-Android) for anyone who wants to test it.
+- Opens backups from the QuietLedger Android app: passphrase backups, and automatic sealed backups when you choose the server key file they were sealed for. The Android app is still in development with no release date yet. Its source code is on [GitHub](https://github.com/TheCaptainDumbass-TCD/QuietLedger-Android) for anyone who wants to test it.
 
 Planned:
 

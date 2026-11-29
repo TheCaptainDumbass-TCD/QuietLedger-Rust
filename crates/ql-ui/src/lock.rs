@@ -2,6 +2,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+use crate::common::Check;
 use crate::theme::{Theme, ThemeSwitcher};
 use crate::Ctx;
 
@@ -15,6 +16,8 @@ pub fn LockScreen(theme: RwSignal<Theme>) -> impl IntoView {
     let code = RwSignal::new(String::new());
     let working = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    let remember = RwSignal::new(true);
+    let dev_build = move || ctx.auth.with(|a| a.dev_build);
     let exists = move || ctx.auth.with(|a| a.ledger_exists);
     let wants_code = move || ctx.auth.with(|a| a.state == "code");
 
@@ -28,10 +31,11 @@ pub fn LockScreen(theme: RwSignal<Theme>) -> impl IntoView {
         let c = confirm.get_untracked();
         let k = code.get_untracked();
         let step = (exists(), wants_code());
+        let keep = dev_build() && remember.get_untracked();
         spawn_local(async move {
             let out = match step {
                 (false, _) => api::create_ledger(p, c).await.map(|_| ()),
-                (true, false) => api::unlock(p).await.map(|_| ()),
+                (true, false) => api::unlock(p, keep).await.map(|_| ()),
                 (true, true) => api::verify_code(k).await.map(|_| ()),
             };
             working.set(false);
@@ -100,7 +104,11 @@ pub fn LockScreen(theme: RwSignal<Theme>) -> impl IntoView {
                             prop:value=move || confirm.get() on:input=move |ev| confirm.set(event_target_value(&ev)) />
                     </Show>
                 </Show>
-                {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
+                <Show when=move || exists() && !wants_code() && dev_build()>
+                    <Check label="Remember on this test build" value=remember />
+                    <p class="muted small">"Test build. With Remember checked, the next launch skips this screen. Release builds always ask."</p>
+                </Show>
+                {move || error.get().or_else(|| ctx.error.get()).map(|e| view! { <p class="error">{e}</p> })}
                 <button class="btn primary" type="submit" disabled=blocked
                     title=move || if exists() { String::new() } else { create_reason().unwrap_or_default() }>
                     {move || if working.get() { "Working" } else if exists() { "Unlock" } else { "Create ledger" }}

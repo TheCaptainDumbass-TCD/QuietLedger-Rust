@@ -2,6 +2,15 @@
 
 QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release builds.
 
+## Unreleased
+
+## 0.2.1
+
+- Opens the phone's automatic sealed backups after you choose the server's private key file. The key is read only to open the backup and is not saved
+- New app icon, a bold ledger book that reads at taskbar size
+- The About card in Settings shows the license and has an Open on GitHub button for the source code
+- Test builds have their own version number so apt upgrades them in place, and their unlock screen can remember the passphrase. Release builds always ask for it
+
 ## 0.2.0
 
 - Demo backup with made-up data in `samples/demo-ledger.qlbk`

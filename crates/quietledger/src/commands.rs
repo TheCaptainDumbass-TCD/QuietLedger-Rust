@@ -88,9 +88,12 @@ fn with_vault<T>(
     }
 }
 
+const SOURCE_URL: &str = "https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust";
+
 #[derive(Serialize)]
 pub struct AppInfo {
     name: &'static str,
+    source: &'static str,
     version: &'static str,
     commit: &'static str,
     platform: String,
@@ -101,6 +104,7 @@ pub struct AppInfo {
 pub fn app_info(state: State<'_, AppState>) -> AppInfo {
     AppInfo {
         name: "QuietLedger",
+        source: SOURCE_URL,
         version: env!("CARGO_PKG_VERSION"),
         commit: env!("QL_BUILD_COMMIT"),
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -116,6 +120,7 @@ pub struct AuthStatus {
     needs_security_key: bool,
     has_totp: bool,
     recovery_codes_left: usize,
+    dev_build: bool,
 }
 
 #[tauri::command]
@@ -136,6 +141,7 @@ pub fn auth_status(state: State<'_, AppState>) -> AuthStatus {
         needs_security_key: vault.as_ref().is_some_and(|v| v.needs_security_key()),
         has_totp: vault.as_ref().is_some_and(|v| v.has_totp()),
         recovery_codes_left: vault.as_ref().map_or(0, |v| v.recovery_codes_left()),
+        dev_build: cfg!(feature = "dev-unlock"),
     }
 }
 
@@ -155,12 +161,25 @@ pub async fn create_ledger(state: State<'_, AppState>, passphrase: String, confi
 }
 
 #[tauri::command]
-pub async fn unlock(state: State<'_, AppState>, passphrase: String) -> CmdResult<AuthStatus> {
+pub async fn unlock(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    passphrase: String,
+    remember: Option<bool>,
+) -> CmdResult<AuthStatus> {
     let vault = Vault::load(&state.vault_path()).map_err(err)?;
     if vault.needs_security_key() {
         return Err("This ledger needs a security key, which this build cannot read yet.".into());
     }
     let unlocked = vault.unlock(&passphrase, None).map_err(err)?;
+    #[cfg(feature = "dev-unlock")]
+    if remember == Some(true) {
+        use tauri::Manager;
+        let path = app.path().app_config_dir().map_err(err)?.join(dev::PASSPHRASE_FILE);
+        dev::write_passphrase(&path, &passphrase)?;
+    }
+    #[cfg(not(feature = "dev-unlock"))]
+    let _ = (app, remember);
     if vault.has_totp() {
         *session(&state) = Session::AwaitingCode { vault, unlocked };
     } else {
@@ -168,6 +187,135 @@ pub async fn unlock(state: State<'_, AppState>, passphrase: String) -> CmdResult
         *session(&state) = Session::Open { vault, store: Box::new(store), unlocked };
     }
     Ok(auth_status(state))
+}
+
+/// Test builds only: unlocks once per launch with the passphrase in the dev passphrase
+/// file. A release build has no such code and always returns nothing.
+#[tauri::command]
+pub async fn dev_unlock(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<AuthStatus>> {
+    #[cfg(feature = "dev-unlock")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tauri::Manager;
+        static TRIED: AtomicBool = AtomicBool::new(false);
+        let locked = matches!(*session(&state), Session::Locked);
+        if TRIED.swap(true, Ordering::SeqCst) || !locked || !state.vault_path().exists() {
+            return Ok(None);
+        }
+        let path = app.path().app_config_dir().map_err(err)?.join(dev::PASSPHRASE_FILE);
+        let Some(passphrase) = dev::read_passphrase(&path)? else { return Ok(None) };
+        unlock(app, state, passphrase.to_string(), None).await.map(Some)
+    }
+    #[cfg(not(feature = "dev-unlock"))]
+    {
+        let _ = (app, state);
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "dev-unlock")]
+mod dev {
+    use std::path::Path;
+    use zeroize::Zeroizing;
+
+    pub const PASSPHRASE_FILE: &str = "dev-passphrase";
+
+    /// Reads the dev passphrase. A missing file means "ask as usual". A file other
+    /// users can read is refused.
+    pub fn read_passphrase(path: &Path) -> Result<Option<Zeroizing<String>>, String> {
+        let Ok(meta) = std::fs::metadata(path) else { return Ok(None) };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(format!("{} can be read by other users. Run chmod 600 on it.", path.display()));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| e.to_string())?);
+        let line = text.trim_end_matches(['\r', '\n']);
+        Ok((!line.is_empty()).then(|| Zeroizing::new(line.to_string())))
+    }
+
+    /// Saves the dev passphrase readable only by this user, then reads it back.
+    pub fn write_passphrase(path: &Path, passphrase: &str) -> Result<(), String> {
+        use std::io::Write;
+        let fail = |e: std::io::Error| format!("Could not save {}: {e}", path.display());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            open.mode(0o600);
+            if path.exists() {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(fail)?;
+            }
+        }
+        let mut file = open.open(path).map_err(fail)?;
+        file.write_all(Zeroizing::new(format!("{passphrase}\n")).as_bytes()).map_err(fail)?;
+        file.sync_all().map_err(fail)?;
+        match read_passphrase(path)? {
+            Some(saved) if saved.as_str() == passphrase => Ok(()),
+            _ => Err(format!("{} did not read back correctly.", path.display())),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write(dir: &Path, text: &str, mode: u32) -> std::path::PathBuf {
+            let path = dir.join(PASSPHRASE_FILE);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+
+        #[test]
+        fn reads_a_private_file_and_drops_the_newline() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write(dir.path(), "correct horse battery\n", 0o600);
+            assert_eq!(read_passphrase(&path).unwrap().unwrap().as_str(), "correct horse battery");
+        }
+
+        #[test]
+        fn refuses_a_file_others_can_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write(dir.path(), "correct horse battery\n", 0o644);
+            assert!(read_passphrase(&path).unwrap_err().contains("chmod 600"));
+        }
+
+        #[test]
+        fn saves_a_private_file_that_reads_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("new").join(PASSPHRASE_FILE);
+            write_passphrase(&path, "correct horse battery").unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(read_passphrase(&path).unwrap().unwrap().as_str(), "correct horse battery");
+        }
+
+        #[test]
+        fn saving_replaces_an_old_passphrase_and_fixes_its_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write(dir.path(), "an older and longer passphrase\n", 0o644);
+            write_passphrase(&path, "correct horse battery").unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(read_passphrase(&path).unwrap().unwrap().as_str(), "correct horse battery");
+        }
+
+        #[test]
+        fn missing_or_empty_file_means_ask() {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(read_passphrase(&dir.path().join(PASSPHRASE_FILE)).unwrap().is_none());
+            let path = write(dir.path(), "\n", 0o600);
+            assert!(read_passphrase(&path).unwrap().is_none());
+        }
+    }
 }
 
 #[tauri::command]
@@ -372,6 +520,14 @@ pub fn delete_holdings_account(state: State<'_, AppState>, account: String) -> C
     with_store(&state, |s| s.delete_holdings_account(&account).map_err(err))
 }
 
+/// Opens the source code page in the default browser. The address is fixed, so the
+/// screen cannot ask for any other.
+#[tauri::command]
+pub fn open_source_page(app: AppHandle) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(SOURCE_URL, None::<&str>).map_err(err)
+}
+
 fn pick(app: &AppHandle, title: &str, name: &str, ext: &[&str]) -> CmdResult<Option<PathBuf>> {
     match app.dialog().file().set_title(title).add_filter(name, ext).blocking_pick_file() {
         None => Ok(None),
@@ -379,10 +535,29 @@ fn pick(app: &AppHandle, title: &str, name: &str, ext: &[&str]) -> CmdResult<Opt
     }
 }
 
+#[derive(Serialize)]
+pub struct PickedBackup {
+    path: String,
+    sealed: bool,
+}
+
+/// Chooses a backup and reads its header to tell a sealed backup from a passphrase one.
 #[tauri::command]
-pub async fn pick_backup(app: AppHandle) -> CmdResult<Option<String>> {
-    Ok(pick(&app, "Open a QuietLedger backup", "QuietLedger backup", &[ql_backup::FILE_EXTENSION])?
-        .map(|p| p.display().to_string()))
+pub async fn pick_backup(app: AppHandle) -> CmdResult<Option<PickedBackup>> {
+    use std::io::Read as _;
+    let Some(path) = pick(&app, "Open a QuietLedger backup", "QuietLedger backup", &[ql_backup::FILE_EXTENSION])? else {
+        return Ok(None);
+    };
+    let mut head = Vec::new();
+    std::fs::File::open(&path).map_err(err)?.take(5).read_to_end(&mut head).map_err(err)?;
+    let sealed = ql_backup::kind(&head).map_err(err)? == ql_backup::Kind::Sealed;
+    Ok(Some(PickedBackup { path: path.display().to_string(), sealed }))
+}
+
+/// Chooses the private key a sealed backup was made for. The app keeps only the path, and only on this screen.
+#[tauri::command]
+pub async fn pick_server_key(app: AppHandle) -> CmdResult<Option<String>> {
+    Ok(pick(&app, "Choose the server key", "PEM private key", &["pem", "key"])?.map(|p| p.display().to_string()))
 }
 
 #[derive(Serialize)]
@@ -400,11 +575,25 @@ pub struct BackupPreview {
     replaces_existing: bool,
 }
 
-/// Decrypts a passphrase backup and shows what is in it. Nothing changes yet.
+/// Decrypts a backup and shows what is in it. Nothing changes yet. A sealed backup needs
+/// the server key file, which is read here and dropped when this returns.
 #[tauri::command]
-pub async fn open_backup(state: State<'_, AppState>, path: String, passphrase: String) -> CmdResult<BackupPreview> {
+pub async fn open_backup(
+    state: State<'_, AppState>,
+    path: String,
+    passphrase: String,
+    key_path: Option<String>,
+) -> CmdResult<BackupPreview> {
     let bytes = std::fs::read(Path::new(&path)).map_err(err)?;
-    let json = ql_backup::read_passphrase(&bytes, &passphrase).map_err(err)?;
+    let key = match key_path {
+        Some(k) => {
+            let pem = zeroize::Zeroizing::new(std::fs::read_to_string(Path::new(&k)).map_err(err)?);
+            Some(ql_backup::ServerKey::from_pem(&pem).map_err(err)?)
+        }
+        None => None,
+    };
+    let json = ql_backup::open(&bytes, &passphrase, key.as_ref()).map_err(err)?;
+    drop(key);
     let file = ql_backup::parse(&json).map_err(err)?;
     let replaces_existing = with_store(&state, |s| s.is_empty().map(|e| !e).map_err(err))?;
     let preview = BackupPreview {
