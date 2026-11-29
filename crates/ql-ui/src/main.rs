@@ -5,6 +5,7 @@ mod debts;
 mod emergency;
 mod expenses;
 mod fmt;
+mod guide;
 mod investments;
 mod lock;
 mod metals;
@@ -32,11 +33,12 @@ pub(crate) enum Panel {
     Investments,
     Metals,
     Backup,
+    Guide,
     Settings,
 }
 
 impl Panel {
-    const ALL: [Panel; 10] = [
+    const ALL: [Panel; 11] = [
         Panel::Overview,
         Panel::Debts,
         Panel::Payoff,
@@ -46,6 +48,7 @@ impl Panel {
         Panel::Investments,
         Panel::Metals,
         Panel::Backup,
+        Panel::Guide,
         Panel::Settings,
     ];
 
@@ -60,6 +63,7 @@ impl Panel {
             Panel::Investments => "Investments",
             Panel::Metals => "Precious metals",
             Panel::Backup => "Import and export",
+            Panel::Guide => "User guide",
             Panel::Settings => "Settings",
         }
     }
@@ -211,6 +215,7 @@ fn App() -> impl IntoView {
                             Panel::Investments => view! { <investments::Investments /> }.into_any(),
                             Panel::Metals => view! { <metals::Metals /> }.into_any(),
                             Panel::Backup => view! { <backup::Backup /> }.into_any(),
+            Panel::Guide => view! { <guide::Guide /> }.into_any(),
                             Panel::Settings => view! { <settings::Settings /> }.into_any(),
                         }}
                     </main>

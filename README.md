@@ -1,12 +1,23 @@
 # QuietLedger
 
-Personal finance desktop app for Debian 13 and Ubuntu. It runs entirely on your own machine with no external server. Windows support is planned.
+Personal finance desktop app for Debian 13 and Ubuntu 24.04 or newer. It runs entirely on your own machine with no external server. Windows support is planned.
 
 ## Status
 
-Alpha 0.2.2, work in progress. Screens and features will change before 1.0.0.
+Version 1.0.0, the first stable release. Tested on Kubuntu 26.04 and checked to install and start on Debian 13 and Ubuntu 24.04.
 
-**Pre-release software.** This is an unfinished alpha. It may have bugs, change without notice or lose data. It is provided as is, without warranty, and you use it at your own risk. Keep your own backups.
+QuietLedger is provided as is, without warranty, under the GPL. Keep your own backups.
+
+## Install
+
+Download `quietledger_1.0.0_amd64.deb` and `SHA256SUMS` from the [1.0.0 release](https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust/releases/tag/v1.0.0), then check and install it:
+
+```sh
+sha256sum -c SHA256SUMS
+sudo apt install ./quietledger_1.0.0_amd64.deb
+```
+
+`sha256sum -c` must print `quietledger_1.0.0_amd64.deb: OK`. If it does not, do not install the file.
 
 ## Features
 
@@ -21,6 +32,7 @@ Working now:
 - Overview with net worth
 - Encrypted database, unlocked with a passphrase and an optional authenticator app. Recovery codes can be copied or saved as a text file
 - Unlock with a YubiKey or other FIDO2 security key: a touch opens the ledger, with the passphrase kept as a fallback. Add a second key as a spare
+- User guide in the app
 - Opens backups from the QuietLedger Android app: passphrase backups, and automatic sealed backups when you choose the server key file they were sealed for. The Android app is still in development with no release date yet. Its source code is on [GitHub](https://github.com/TheCaptainDumbass-TCD/QuietLedger-Android) for anyone who wants to test it.
 
 Planned:
@@ -68,9 +80,13 @@ Every name and number below is made up demo data.
 
 ![Import](docs/screenshots/09-import.png)
 
-**Settings:** authenticator app, passphrase and online prices.
+**Settings:** security keys, authenticator app, passphrase and online prices.
 
 ![Settings](docs/screenshots/10-settings.png)
+
+**User guide:** how each screen works and how to keep your data safe.
+
+![User guide](docs/screenshots/13-user-guide.png)
 
 **Dark mode:** system, light or dark.
 

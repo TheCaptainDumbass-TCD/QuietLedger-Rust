@@ -4,6 +4,15 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 1.0.0
+
+First stable release, for Debian and Ubuntu.
+
+- User guide in the app, under User guide in the sidebar
+- Ledgers made by 0.1.0 and later keep opening, checked by a test with a vault from 0.2.1
+- No pre-release note in the app, since this is a stable release
+- The release has a SHA256SUMS file to check the download
+
 ## 0.2.2
 
 - Unlock with a YubiKey or other FIDO2 security key. Add it in Settings with your passphrase and the key's PIN, then a touch opens the ledger with no passphrase. The authenticator code is still asked for when it is on
