@@ -51,8 +51,8 @@ Working now:
 
 Planned:
 
-- Precious metals invoice import
-- Signed Windows installers
+- Precious metals invoice import from APMEX and SD Bullion
+- Code signed Windows installers and a GPG signed SHA256SUMS
 
 ## Screenshots
 
