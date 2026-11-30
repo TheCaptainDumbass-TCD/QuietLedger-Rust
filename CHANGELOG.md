@@ -4,6 +4,15 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 1.1.2
+
+Security fixes.
+
+- Tauri is updated to 2.13, which moves the Linux window toolkit to glib 0.22 and fixes GHSA-wrw7-89jp-8q8g
+- On Linux the open and save dialogs are now the desktop's own file picker
+- Salts and nonces for backups and the vault come straight from the system random generator in one step
+- The developer tools no longer print figures from a backup. The backup check compares totals and prints only whether each one matches
+
 ## 1.1.1
 
 Security update and a website link.

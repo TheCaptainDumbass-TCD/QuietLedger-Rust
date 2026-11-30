@@ -59,6 +59,8 @@ cd crates/quietledger && cargo tauri build
 
 The package is written to `target/release/bundle/deb/`.
 
+`tauri-plugin-dialog` is built with only its `xdg-portal` feature, so on Linux the open and save dialogs are the desktop's own file picker. Its default `gtk3` feature still pulls in GTK 0.18, which cannot be linked next to the GTK 0.19 that Tauri 2.13 uses.
+
 Test builds can skip the passphrase screen. Build them with the script, which turns on the `dev-unlock` feature:
 
 ```sh
