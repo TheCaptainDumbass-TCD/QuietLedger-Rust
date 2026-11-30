@@ -33,7 +33,7 @@ fn main() {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
             }
-            app.manage(AppState { dir, session: Mutex::new(Session::Locked), pending: Mutex::new(None), picked: Mutex::default(), attempts: Mutex::default(), rotation: Mutex::default() });
+            app.manage(AppState { dir, session: Mutex::new(Session::Locked), pending: Mutex::new(None), picked: Mutex::default(), attempts: Mutex::default(), rotation: Mutex::default(), keys_dropped: Mutex::default() });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

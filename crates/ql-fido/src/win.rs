@@ -69,6 +69,7 @@ fn credential(id: &mut [u8]) -> WEBAUTHN_CREDENTIAL {
 
 /// Makes a new credential on the key the user touches. `exclude` holds the
 /// keys already added. Windows asks for the key's PIN itself, so `pin` is unused.
+/// The key must verify its PIN.
 pub fn enroll(exclude: &[&[u8]], _pin: Option<Zeroizing<String>>) -> Result<Vec<u8>, FidoError> {
     check_api_version()?;
     let rp_id = HSTRING::from(RP_ID);
@@ -111,7 +112,7 @@ pub fn enroll(exclude: &[&[u8]], _pin: Option<Zeroizing<String>>) -> Result<Vec<
         opts.CredentialList = WEBAUTHN_CREDENTIALS { cCredentials: excluded.len() as u32, pCredentials: excluded.as_mut_ptr() };
         opts.Extensions = WEBAUTHN_EXTENSIONS { cExtensions: 1, pExtensions: &mut ext };
         opts.dwAuthenticatorAttachment = WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM;
-        opts.dwUserVerificationRequirement = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED;
+        opts.dwUserVerificationRequirement = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
         let hwnd: HWND = GetForegroundWindow();
         let made = WebAuthNAuthenticatorMakeCredential(hwnd, &rp, &user, &params, &client, Some(&opts)).map_err(map_error)?;
         let a = &*made;
@@ -139,8 +140,9 @@ pub fn enroll(exclude: &[&[u8]], _pin: Option<Zeroizing<String>>) -> Result<Vec<
 
 /// Asks the key the user touches for the output of whichever enrolled
 /// credential it holds. Windows sends every credential with its own salt, so
-/// one touch is enough.
-pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
+/// one touch is enough. Windows asks for the key's PIN in its own window, and
+/// the answer must show the key verified it.
+pub fn output(keys: &[Enrolled<'_>], _pin: Option<Zeroizing<String>>) -> Result<Output, FidoError> {
     if keys.is_empty() {
         return Err(FidoError::NotEnrolled);
     }
@@ -176,7 +178,7 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
         opts.dwTimeoutMilliseconds = TIMEOUT_MS;
         opts.CredentialList = WEBAUTHN_CREDENTIALS { cCredentials: allowed.len() as u32, pCredentials: allowed.as_mut_ptr() };
         opts.dwAuthenticatorAttachment = WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM;
-        opts.dwUserVerificationRequirement = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED;
+        opts.dwUserVerificationRequirement = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
         opts.dwFlags = WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG;
         opts.pHmacSecretSaltValues = &mut values;
         let hwnd: HWND = GetForegroundWindow();
@@ -187,6 +189,9 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
             if a.dwVersion < WEBAUTHN_ASSERTION_VERSION_3 || a.pHmacSecret.is_null() || (*a.pHmacSecret).cbFirst != 32 || (*a.pHmacSecret).pbFirst.is_null() {
                 return Err(FidoError::NoHmacSecret);
             }
+            if !user_verified(&copy_bytes(a.pbAuthenticatorData, a.cbAuthenticatorData)?) {
+                return Err(FidoError::PinNotChecked);
+            }
             let h = &*a.pHmacSecret;
             let mut secret = Zeroizing::new([0u8; 32]);
             secret.copy_from_slice(std::slice::from_raw_parts(h.pbFirst, 32));
@@ -195,47 +200,6 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
                 return Err(FidoError::NotEnrolled);
             }
             Ok(Output { credential_id, secret })
-        })();
-        WebAuthNFreeAssertion(signed);
-        result
-    }
-}
-
-/// Checks the key's PIN, which Windows asks for in its own window, with a
-/// touch of an enrolled credential, and returns that credential. The key must
-/// report that it verified the user.
-pub fn verify_pin(keys: &[Enrolled<'_>], _pin: Option<Zeroizing<String>>) -> Result<Vec<u8>, FidoError> {
-    if keys.is_empty() {
-        return Err(FidoError::NotEnrolled);
-    }
-    check_api_version()?;
-    let mut ids: Vec<Vec<u8>> = keys.iter().map(|k| k.credential_id.to_vec()).collect();
-    let mut allowed: Vec<WEBAUTHN_CREDENTIAL> = ids.iter_mut().map(|id| credential(id)).collect();
-    let rp_id = HSTRING::from(RP_ID);
-    let mut json = client_json("webauthn.get");
-    let client = client_data(&mut json);
-    // SAFETY: every pointer in the options points at a local that outlives the call.
-    unsafe {
-        let mut opts: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS = std::mem::zeroed();
-        opts.dwVersion = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_CURRENT_VERSION;
-        opts.dwTimeoutMilliseconds = TIMEOUT_MS;
-        opts.CredentialList = WEBAUTHN_CREDENTIALS { cCredentials: allowed.len() as u32, pCredentials: allowed.as_mut_ptr() };
-        opts.dwAuthenticatorAttachment = WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM;
-        opts.dwUserVerificationRequirement = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
-        let hwnd: HWND = GetForegroundWindow();
-        let signed =
-            WebAuthNAuthenticatorGetAssertion(hwnd, PCWSTR(rp_id.as_ptr()), &client, Some(&opts)).map_err(map_error)?;
-        let a = &*signed;
-        let result = (|| {
-            let data = copy_bytes(a.pbAuthenticatorData, a.cbAuthenticatorData)?;
-            if !user_verified(&data) {
-                return Err(FidoError::PinNotChecked);
-            }
-            let credential_id = copy_bytes(a.Credential.pbId, a.Credential.cbId)?;
-            if !keys.iter().any(|k| k.credential_id == credential_id.as_slice()) {
-                return Err(FidoError::NotEnrolled);
-            }
-            Ok(credential_id)
         })();
         WebAuthNFreeAssertion(signed);
         result

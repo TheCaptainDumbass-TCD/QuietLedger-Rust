@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/ql-core", "crates/ql-backup", "crates/ql-store", "crates/ql-auth", "crates/ql-fido", "crates/ql-import", "crates/ql-quotes", "crates/quietledger"]
 
 [workspace.package]
-version = "1.1.3"
+version = "1.1.4"
 edition = "2021"
 rust-version = "1.82"
 authors = ["Dennis Ayotte <dennis@thecaptaindumbass.com>"]

@@ -47,7 +47,7 @@ pub const FILE_EXTENSION: &str = "qlbk";
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
 pub const MIN_PASSPHRASE_LENGTH: usize = 10;
 pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_PLAINTEXT_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024;
 
 const SALT_SIZE: usize = 16;
 const NONCE_SIZE: usize = 12;

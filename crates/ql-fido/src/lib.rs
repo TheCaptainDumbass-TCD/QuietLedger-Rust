@@ -25,8 +25,10 @@ pub enum FidoError {
     MoreThanOneKey,
     #[error("The key was not touched in time. Try again and touch it when it blinks.")]
     Timeout,
-    #[error("This key has a PIN. Enter the key's PIN and try again.")]
+    #[error("Enter the security key's PIN and try again.")]
     PinRequired,
+    #[error("This key has no PIN. Set a PIN on it first, for example with YubiKey Manager, then add it again.")]
+    PinNotSet,
     #[error("That PIN is not correct. Too many wrong tries lock the key.")]
     WrongPin,
     #[error("This key is blocked after too many wrong PINs. Unplug it and plug it back in, or reset its PIN.")]
@@ -41,7 +43,7 @@ pub enum FidoError {
     Canceled,
     #[error("This version of Windows is too old for security keys. Update Windows, or unlock with the passphrase.")]
     WindowsTooOld,
-    #[error("The key did not check a PIN. Set a PIN on the key, or use the passphrase.")]
+    #[error("The key did not check its PIN. Set a PIN on the key, or use the passphrase.")]
     PinNotChecked,
     #[error("The key refused the request.")]
     Denied,
@@ -70,12 +72,12 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
 #[cfg(not(windows))]
 mod hid;
 #[cfg(not(windows))]
-pub use hid::{enroll, output, verify_pin};
+pub use hid::{enroll, output};
 
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{enroll, output, verify_pin};
+pub use win::{enroll, output};
 
 /// True where the app asks for the key's PIN itself. Windows asks in its own window.
 pub const PIN_IN_APP: bool = cfg!(not(windows));
@@ -86,6 +88,6 @@ mod tests {
 
     #[test]
     fn no_enrolled_keys_is_refused_before_touching_the_key() {
-        assert!(matches!(output(&[]), Err(FidoError::NotEnrolled)));
+        assert!(matches!(output(&[], None), Err(FidoError::NotEnrolled)));
     }
 }

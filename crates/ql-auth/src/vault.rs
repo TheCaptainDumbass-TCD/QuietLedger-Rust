@@ -81,6 +81,15 @@ pub struct SecurityKey {
     pub credential_id: String,
     /// Hex 32 byte salt sent to the key with every unlock.
     pub hmac_salt: String,
+    /// The wrap uses the output the key gives after checking its PIN. Keys
+    /// added before 1.1.4 used the output made without the PIN and are dropped.
+    /// Left out when false, so a vault sealed before the field existed still matches its seal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pin_verified: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl SecurityKey {
@@ -89,6 +98,7 @@ impl SecurityKey {
             label: label.into(),
             credential_id: HEXLOWER.encode(credential_id),
             hmac_salt: HEXLOWER.encode(&random::<32>()),
+            pin_verified: true,
         }
     }
 
@@ -280,8 +290,15 @@ impl Vault {
         self.seal.as_deref()
     }
 
-    pub fn is_enrolled(&self, credential_id: &[u8]) -> bool {
-        self.security_keys().iter().any(|k| k.credential_id_bytes() == credential_id)
+    /// Drops keys added before unlocking needed the key's PIN. Returns how many.
+    pub fn drop_keys_without_pin(&mut self, unlocked: &Unlocked) -> usize {
+        let before = self.wraps.len();
+        self.wraps.retain(|w| w.security_key.as_ref().is_none_or(|k| k.pin_verified));
+        let dropped = before - self.wraps.len();
+        if dropped > 0 {
+            self.reseal(unlocked);
+        }
+        dropped
     }
 
     fn salt_bytes(&self) -> Result<Vec<u8>, VaultError> {
@@ -325,7 +342,12 @@ impl Vault {
         let (key, wrap) = self
             .wraps
             .iter()
-            .find_map(|w| w.security_key.as_ref().filter(|k| k.credential_id_bytes() == credential_id).map(|k| (k, w)))
+            .find_map(|w| {
+                w.security_key
+                    .as_ref()
+                    .filter(|k| k.pin_verified && k.credential_id_bytes() == credential_id)
+                    .map(|k| (k, w))
+            })
             .ok_or(VaultError::UnknownSecurityKey)?;
         let plain = open(&security_key_key(key, output), &wrap.database_key, DB_KEY_AAD)
             .ok_or(VaultError::UnknownSecurityKey)?;
@@ -484,6 +506,8 @@ mod tests {
     use super::*;
 
     const PASS: &str = "correct horse battery";
+    /// Made-up passphrase of tests/fixtures/vault-1.1.3.json.
+    const FIXTURE_PASS: &str = "fixture passphrase 113";
 
     #[test]
     fn passphrase_only_round_trip() {
@@ -536,6 +560,35 @@ mod tests {
         assert!(new.check_seal(&r).unwrap());
         // An old copy of the vault still gives only the old key, which no longer opens the database.
         assert_eq!(old.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).unwrap().database_key(), u.database_key());
+    }
+
+    #[test]
+    fn keys_added_without_the_pin_no_longer_unlock_and_are_dropped() {
+        let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
+        let mut old = SecurityKey::new("Old", b"old");
+        old.pin_verified = false;
+        let new = SecurityKey::new("New", b"new");
+        vault.add_security_key(&u, PASS, old.clone(), &[1; 32]).unwrap();
+        vault.add_security_key(&u, PASS, new.clone(), &[2; 32]).unwrap();
+        assert!(matches!(vault.unlock_with_key(&old.credential_id_bytes(), &[1; 32]), Err(VaultError::UnknownSecurityKey)));
+        assert!(vault.unlock_with_key(&new.credential_id_bytes(), &[2; 32]).is_ok());
+        assert_eq!(vault.drop_keys_without_pin(&u), 1);
+        assert_eq!(vault.security_keys().len(), 1);
+        assert!(vault.check_seal(&u).unwrap());
+        assert_eq!(vault.drop_keys_without_pin(&u), 0);
+        let json = serde_json::to_string(&old).unwrap().replace(",\"pin_verified\":false", "");
+        assert!(!serde_json::from_str::<SecurityKey>(&json).unwrap().pin_verified, "a key from an older vault reads as added without the PIN");
+    }
+
+    #[test]
+    fn a_vault_sealed_by_1_1_3_still_matches_its_seal() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vault-1.1.3.json");
+        let vault = Vault::load(&path).unwrap();
+        let u = vault.unlock(FIXTURE_PASS).unwrap();
+        assert!(vault.check_seal(&u).unwrap(), "a vault sealed by 1.1.3 must not read as edited");
+        assert_eq!(vault.security_keys().len(), 1);
+        assert!(!vault.security_keys()[0].pin_verified);
+        assert!(matches!(vault.unlock_with_key(b"fixture-key", &[7; 32]), Err(VaultError::UnknownSecurityKey)));
     }
 
     #[test]

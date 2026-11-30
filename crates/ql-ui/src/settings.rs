@@ -25,8 +25,8 @@ pub fn Settings() -> impl IntoView {
     let key_pass = RwSignal::new(String::new());
     let key_pin = RwSignal::new(String::new());
     let on_windows = move || info.with(|i| i.platform.starts_with("windows"));
-    let use_pin = RwSignal::new(false);
-    let pass_pin = RwSignal::new(String::new());
+    let keep_pin = RwSignal::new(String::new());
+    let keys_dropped = move || ctx.auth.with(|a| a.keys_dropped);
     let removing = RwSignal::new(None::<KeyInfo>);
     let remove_pass = RwSignal::new(String::new());
     let to_keep = RwSignal::new(None::<Vec<KeyInfo>>);
@@ -79,7 +79,8 @@ pub fn Settings() -> impl IntoView {
         });
     };
     let keep_key = move |id: String| {
-        ctx.run("Touch this key when it blinks.", api::keep_security_key(id.clone()), move |_| {
+        ctx.run("Touch this key when it blinks.", api::keep_security_key(id.clone(), keep_pin.get_untracked()), move |_| {
+            keep_pin.set(String::new());
             kept.update(|k| k.push(id));
         });
     };
@@ -92,6 +93,8 @@ pub fn Settings() -> impl IntoView {
     let key_reason = move || {
         if key_pass.get().is_empty() {
             Some("Enter your passphrase first.".to_string())
+        } else if !on_windows() && key_pin.get().is_empty() {
+            Some("Enter the key's PIN. QuietLedger needs a key with a PIN set.".to_string())
         } else {
             None
         }
@@ -133,10 +136,8 @@ pub fn Settings() -> impl IntoView {
         });
     };
     let pass_reason = move || {
-        if !use_pin.get() && current.get().is_empty() {
+        if current.get().is_empty() && !by_key() {
             Some("Enter your current passphrase.".to_string())
-        } else if use_pin.get() && !on_windows() && pass_pin.get().is_empty() {
-            Some("Enter your security key's PIN.".to_string())
         } else if new.get().chars().count() < MIN_PASSPHRASE {
             Some(format!("Use at least {MIN_PASSPHRASE} characters."))
         } else if new.get() != confirm.get() {
@@ -146,21 +147,11 @@ pub fn Settings() -> impl IntoView {
         }
     };
     let change = move |_| {
-        let pin_check = use_pin.get_untracked();
-        let fut = api::change_passphrase(
-            current.get_untracked(),
-            pin_check,
-            pass_pin.get_untracked(),
-            new.get_untracked(),
-            confirm.get_untracked(),
-        );
-        let label = if pin_check { "Touch your security key when it blinks." } else { "Checking the passphrase" };
-        ctx.run(label, fut, move |list| {
+        let fut = api::change_passphrase(current.get_untracked(), new.get_untracked(), confirm.get_untracked());
+        ctx.run("Checking the passphrase", fut, move |list| {
             current.set(String::new());
-            pass_pin.set(String::new());
             new.set(String::new());
             confirm.set(String::new());
-            use_pin.set(false);
             start_keep(list, "Passphrase changed.");
         });
     };
@@ -187,8 +178,11 @@ pub fn Settings() -> impl IntoView {
             </div>
             <div class="card">
                 <h2>"Security key"</h2>
-                <p class="muted small">"Unlock with a touch of a YubiKey or other FIDO2 key instead of typing the passphrase. The authenticator code is still asked for if it is on. The passphrase keeps working if a key is lost, so add a second key as a spare."</p>
+                <p class="muted small">"Unlock with the PIN and a touch of a YubiKey or other FIDO2 key instead of typing the passphrase. The key must have a PIN set. The authenticator code is still asked for if it is on. The passphrase keeps working if a key is lost, so add a second key as a spare."</p>
                 <p class="notice small">"If you forget the passphrase and lose every key, only a restore from your own backup gets your data back."</p>
+                <Show when=keys_dropped>
+                    <p class="notice small">"Your security keys were removed because unlocking now needs each key's PIN as well as a touch. Add them again below."</p>
+                </Show>
                 <Show when=move || !keys.with(|k| k.is_empty())>
                     <table class="table">
                         <For each=move || keys.get() key=|k| (k.credential_id.clone(), k.label.clone()) let:k>
@@ -205,9 +199,9 @@ pub fn Settings() -> impl IntoView {
                 <Field label="Name" value=key_label placeholder="YubiKey 5" />
                 <input class="input" type="password" placeholder="Your passphrase" prop:value=move || key_pass.get() on:input=move |ev| key_pass.set(event_target_value(&ev)) />
                 <Show when=move || !on_windows() fallback=|| view! {
-                    <p class="muted small">"Windows shows its own window for the touch, and asks for the key's PIN there if your key has one."</p>
+                    <p class="muted small">"Windows shows its own window for the touch and asks for the key's PIN there. The key needs a PIN set."</p>
                 }>
-                    <input class="input" type="password" placeholder="Key PIN, if your key has one" prop:value=move || key_pin.get() on:input=move |ev| key_pin.set(event_target_value(&ev)) />
+                    <input class="input" type="password" placeholder="Key PIN" prop:value=move || key_pin.get() on:input=move |ev| key_pin.set(event_target_value(&ev)) />
                 </Show>
                 <div class="toolbar">
                     <button class="btn primary" on:click=add_key disabled=move || key_reason().is_some() || ctx.busy.get().is_some()
@@ -216,24 +210,11 @@ pub fn Settings() -> impl IntoView {
             </div>
             <div class="card">
                 <h2>"Change passphrase"</h2>
-                <Show when=move || !use_pin.get()>
+                <Show when=by_key fallback=move || view! {
                     <input class="input" type="password" placeholder="Current passphrase" prop:value=move || current.get() on:input=move |ev| current.set(event_target_value(&ev)) />
-                </Show>
-                <Show when=move || !keys.with(|k| k.is_empty())>
-                    <label class="check small">
-                        <input type="checkbox" prop:checked=move || use_pin.get() on:change=move |ev| use_pin.set(event_target_checked(&ev)) />
-                        " I forgot it. Check my security key's PIN instead."
-                    </label>
-                </Show>
-                <Show when=move || use_pin.get()>
-                    <Show when=move || !on_windows() fallback=|| view! {
-                        <p class="muted small">"Windows asks for the key's PIN in its own window. The key needs a PIN set."</p>
-                    }>
-                        <input class="input" type="password" placeholder="Security key PIN" prop:value=move || pass_pin.get() on:input=move |ev| pass_pin.set(event_target_value(&ev)) />
-                    </Show>
-                </Show>
-                <Show when=by_key>
-                    <p class="muted small">"You unlocked with your security key. Changing the passphrase still needs the current one or the key's PIN."</p>
+                    <p class="muted small">"Forgot it? Lock, unlock with your security key and its PIN, then come back here."</p>
+                }>
+                    <p class="muted small">"You unlocked with your security key and its PIN, so the current passphrase is not needed."</p>
                 </Show>
                 <input class="input" type="password" placeholder="New passphrase" prop:value=move || new.get() on:input=move |ev| new.set(event_target_value(&ev)) />
                 <input class="input" type="password" placeholder="Type it again" prop:value=move || confirm.get() on:input=move |ev| confirm.set(event_target_value(&ev)) />
@@ -302,6 +283,11 @@ pub fn Settings() -> impl IntoView {
         {move || to_keep.get().map(|list| view! {
             <Modal title="Keep your security keys".into()>
                 <p class="small">"The database key is about to change. Touch each key you want to keep using. Any key you skip is removed and has to be added again."</p>
+                <Show when=move || !on_windows() fallback=|| view! {
+                    <p class="muted small">"Windows asks for each key's PIN in its own window."</p>
+                }>
+                    <input class="input" type="password" placeholder="PIN of the key you touch next" prop:value=move || keep_pin.get() on:input=move |ev| keep_pin.set(event_target_value(&ev)) />
+                </Show>
                 <table class="table">
                     {list.into_iter().map(|k| {
                         let id = k.credential_id.clone();
@@ -314,7 +300,9 @@ pub fn Settings() -> impl IntoView {
                                     <Show when=is_kept fallback=move || {
                                         let id = id.clone();
                                         view! {
-                                            <button class="btn small" disabled=move || ctx.busy.get().is_some()
+                                            <button class="btn small"
+                                                disabled=move || ctx.busy.get().is_some() || (!on_windows() && keep_pin.get().is_empty())
+                                                title=move || if !on_windows() && keep_pin.get().is_empty() { "Enter the key's PIN first." } else { "" }
                                                 on:click=move |_| keep_key(id.clone())>"Touch to keep"</button>
                                         }
                                     }>

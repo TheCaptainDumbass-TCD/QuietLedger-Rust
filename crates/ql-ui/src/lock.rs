@@ -22,7 +22,9 @@ pub fn LockScreen(theme: RwSignal<Theme>) -> impl IntoView {
     let use_passphrase = RwSignal::new(false);
     let key_started = RwSignal::new(false);
     let key_waiting = RwSignal::new(false);
+    let key_pin = RwSignal::new(String::new());
     let info = expect_context::<RwSignal<AppInfo>>();
+    let on_windows = move || info.with(|i| i.platform.starts_with("windows"));
     let pre_release = move || info.with(|i| is_pre_release(&i.version));
     let dev_build = move || ctx.auth.with(|a| a.dev_build);
     let has_key = move || ctx.auth.with(|a| a.has_security_key);
@@ -37,17 +39,20 @@ pub fn LockScreen(theme: RwSignal<Theme>) -> impl IntoView {
         key_waiting.set(true);
         error.set(None);
         spawn_local(async move {
-            let out = api::unlock_with_key().await;
+            let out = api::unlock_with_key(key_pin.get_untracked()).await;
             key_waiting.set(false);
             match out {
-                Ok(_) => ctx.reload_auth(),
+                Ok(_) => {
+                    key_pin.set(String::new());
+                    ctx.reload_auth()
+                }
                 Err(_) if use_passphrase.get_untracked() => {}
                 Err(e) => error.set(Some(e)),
             }
         });
     };
     Effect::new(move |_| {
-        if key_mode() && !key_started.get_untracked() {
+        if key_mode() && on_windows() && !key_started.get_untracked() {
             key_started.set(true);
             start_key();
         }
@@ -103,7 +108,7 @@ pub fn LockScreen(theme: RwSignal<Theme>) -> impl IntoView {
             || if !exists() {
                 create_reason().is_some()
             } else if key_mode() {
-                key_waiting.get()
+                key_waiting.get() || (!on_windows() && key_pin.get().is_empty())
             } else if wants_code() {
                 code.get().trim().is_empty()
             } else {
@@ -149,7 +154,17 @@ pub fn LockScreen(theme: RwSignal<Theme>) -> impl IntoView {
                             <Check label="I understand" value=understood />
                         </Show>
                     }>
-                        <p>{move || if key_waiting.get() { "Touch your security key now. It blinks while it waits." } else { "Insert your security key, then click Unlock and touch the key when it blinks." }}</p>
+                        <Show when=move || !on_windows()>
+                            <input class="input" type="password" autofocus placeholder="Security key PIN"
+                                prop:value=move || key_pin.get() on:input=move |ev| key_pin.set(event_target_value(&ev)) />
+                        </Show>
+                        <p>{move || if key_waiting.get() {
+                            "Touch your security key now. It blinks while it waits."
+                        } else if on_windows() {
+                            "Insert your security key, then click Unlock. Windows asks for the key's PIN and a touch."
+                        } else {
+                            "Insert your security key, enter its PIN, then click Unlock and touch the key when it blinks."
+                        }}</p>
                     </Show>
                 </Show>
                 <Show when=move || exists() && !wants_code() && !key_mode() && dev_build()>
@@ -166,7 +181,7 @@ pub fn LockScreen(theme: RwSignal<Theme>) -> impl IntoView {
                         on:click=move |_| {
                             error.set(None);
                             use_passphrase.update(|p| *p = !*p);
-                            if !use_passphrase.get_untracked() {
+                            if !use_passphrase.get_untracked() && on_windows() {
                                 start_key();
                             }
                         }>

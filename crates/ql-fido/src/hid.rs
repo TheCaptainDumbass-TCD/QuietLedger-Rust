@@ -23,6 +23,8 @@ fn map_error(e: anyhow::Error) -> FidoError {
         FidoError::Timeout
     } else if code("0x36 ") {
         FidoError::PinRequired
+    } else if code("0x35 ") {
+        FidoError::PinNotSet
     } else if code("0x31 ") {
         FidoError::WrongPin
     } else if code("0x32 ") || code("0x34 ") {
@@ -42,15 +44,12 @@ fn device() -> Result<FidoKeyHid, FidoError> {
 
 /// Makes a new credential on the key that is plugged in. `exclude` holds the
 /// keys already added, so the same key cannot be added twice. `pin` is the
-/// key's own PIN, needed only when the key has one.
+/// key's own PIN, which every key used with QuietLedger must have.
 pub fn enroll(exclude: &[&[u8]], pin: Option<Zeroizing<String>>) -> Result<Vec<u8>, FidoError> {
+    let pin = pin.filter(|p| !p.is_empty()).ok_or(FidoError::PinRequired)?;
     let dev = device()?;
     let challenge = random::<32>();
-    let mut args = MakeCredentialArgsBuilder::new(RP_ID, &challenge);
-    args = match pin.as_deref() {
-        Some(p) => args.pin(p),
-        None => args.without_pin_and_uv(),
-    };
+    let mut args = MakeCredentialArgsBuilder::new(RP_ID, &challenge).pin(&pin);
     for id in exclude {
         args = args.exclude_authenticator(id);
     }
@@ -66,21 +65,26 @@ pub fn enroll(exclude: &[&[u8]], pin: Option<Zeroizing<String>>) -> Result<Vec<u
 
 /// Asks the plugged in key for the output of whichever enrolled credential it
 /// holds. A silent check, with no touch, finds that credential first, because
-/// each key has its own salt.
-pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
+/// each key has its own salt. The key checks its PIN first, and gives a
+/// different output without it, so only the real key with its PIN opens the vault.
+pub fn output(keys: &[Enrolled<'_>], pin: Option<Zeroizing<String>>) -> Result<Output, FidoError> {
     if keys.is_empty() {
         return Err(FidoError::NotEnrolled);
     }
+    let pin = pin.filter(|p| !p.is_empty()).ok_or(FidoError::PinRequired)?;
     let dev = device()?;
     let key = find(&dev, keys)?;
     let challenge = random::<32>();
     let args = GetAssertionArgsBuilder::new(RP_ID, &challenge)
         .credential_id(key.credential_id)
-        .without_pin_and_uv()
+        .pin(&pin)
         .extensions(&[Gext::HmacSecret(Some(key.salt))])
         .build();
     let signed = dev.get_assertion_with_args(&args).map_err(map_error)?;
     let assertion = signed.into_iter().next().ok_or(FidoError::NoHmacSecret)?;
+    if !assertion.flags.user_verified_result {
+        return Err(FidoError::PinNotChecked);
+    }
     let secret = assertion
         .extensions
         .iter()
@@ -90,25 +94,6 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
         })
         .ok_or(FidoError::NoHmacSecret)?;
     Ok(Output { credential_id: key.credential_id.to_vec(), secret })
-}
-
-/// Checks the key's PIN with a touch of one of the enrolled credentials, and
-/// returns that credential. The key must report that it verified the PIN.
-pub fn verify_pin(keys: &[Enrolled<'_>], pin: Option<Zeroizing<String>>) -> Result<Vec<u8>, FidoError> {
-    if keys.is_empty() {
-        return Err(FidoError::NotEnrolled);
-    }
-    let pin = pin.filter(|p| !p.is_empty()).ok_or(FidoError::PinRequired)?;
-    let dev = device()?;
-    let key = find(&dev, keys)?;
-    let challenge = random::<32>();
-    let args = GetAssertionArgsBuilder::new(RP_ID, &challenge).credential_id(key.credential_id).pin(&pin).build();
-    let signed = dev.get_assertion_with_args(&args).map_err(map_error)?;
-    let assertion = signed.into_iter().next().ok_or(FidoError::PinNotChecked)?;
-    if !assertion.flags.user_verified_result {
-        return Err(FidoError::PinNotChecked);
-    }
-    Ok(key.credential_id.to_vec())
 }
 
 /// Finds which enrolled credential the plugged in key holds, with a silent check and no touch.
@@ -151,6 +136,7 @@ mod tests {
         assert_eq!(status("0x2F CTAP2_ERR_USER_ACTION_TIMEOUT   Timeout waiting for user interaction."), FidoError::Timeout);
         assert_eq!(status("0x36 CTAP2_ERR_PIN_REQUIRED  PIN is required for the selected operation."), FidoError::PinRequired);
         assert_eq!(status("0x31 CTAP2_ERR_PIN_INVALID   PIN Invalid."), FidoError::WrongPin);
+        assert_eq!(status("0x35 CTAP2_ERR_PIN_NOT_SET   PIN not set."), FidoError::PinNotSet);
         assert_eq!(status("FIDO device not found."), FidoError::NoKey);
         assert_eq!(status("Multiple FIDO devices found."), FidoError::MoreThanOneKey);
         assert!(matches!(status("something new"), FidoError::Other(_)));

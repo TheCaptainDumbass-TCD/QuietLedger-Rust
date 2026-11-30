@@ -29,6 +29,8 @@ pub struct AuthStatus {
     pub recovery_codes_left: usize,
     #[serde(default)]
     pub dev_build: bool,
+    #[serde(default)]
+    pub keys_dropped: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -120,8 +122,8 @@ pub struct KeyInfo {
     pub credential_id: String,
 }
 
-pub async fn unlock_with_key() -> Result<AuthStatus, String> {
-    invoke("unlock_with_key", NoArgs {}).await
+pub async fn unlock_with_key(pin: String) -> Result<AuthStatus, String> {
+    invoke("unlock_with_key", json!({ "pin": pin })).await
 }
 pub async fn security_keys() -> Result<Vec<KeyInfo>, String> {
     invoke("security_keys", NoArgs {}).await
@@ -132,8 +134,8 @@ pub async fn add_security_key(passphrase: String, label: String, pin: String) ->
 pub async fn remove_security_key(credential_id: String, passphrase: String) -> Result<Vec<KeyInfo>, String> {
     invoke("remove_security_key", json!({ "credentialId": credential_id, "passphrase": passphrase })).await
 }
-pub async fn keep_security_key(credential_id: String) -> Result<(), String> {
-    invoke("keep_security_key", json!({ "credentialId": credential_id })).await
+pub async fn keep_security_key(credential_id: String, pin: String) -> Result<(), String> {
+    invoke("keep_security_key", json!({ "credentialId": credential_id, "pin": pin })).await
 }
 pub async fn finish_rotation() -> Result<Vec<KeyInfo>, String> { invoke("finish_rotation", NoArgs {}).await }
 pub async fn cancel_rotation() -> Result<(), String> { invoke("cancel_rotation", NoArgs {}).await }
@@ -189,12 +191,8 @@ pub async fn totp_disable(code: String) -> Result<(), String> { invoke("totp_dis
 pub async fn recovery_regenerate(code: String) -> Result<Vec<String>, String> {
     invoke("recovery_regenerate", json!({ "code": code })).await
 }
-pub async fn change_passphrase(current: String, use_key_pin: bool, pin: String, new: String, confirm: String) -> Result<Vec<KeyInfo>, String> {
-    invoke(
-        "change_passphrase",
-        json!({ "current": current, "useKeyPin": use_key_pin, "pin": pin, "new": new, "confirm": confirm }),
-    )
-    .await
+pub async fn change_passphrase(current: String, new: String, confirm: String) -> Result<Vec<KeyInfo>, String> {
+    invoke("change_passphrase", json!({ "current": current, "new": new, "confirm": confirm })).await
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

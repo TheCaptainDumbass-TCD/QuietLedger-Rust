@@ -4,6 +4,16 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 1.1.4
+
+Security keys now need their PIN.
+
+- Unlocking with a security key asks for the key's PIN as well as a touch. The ledger key is wrapped with the secret the key gives only after it checks its PIN, so a key without its PIN, or a device that pretends to be one, cannot open the ledger
+- Keys added before 1.1.4 opened the ledger with a touch alone. They are removed the first time 1.1.4 opens the ledger, so add each key again in Settings. A key must have a PIN set
+- A forgotten passphrase is replaced after unlocking with a key and its PIN. The separate PIN check from 1.1.3 is gone
+- Keeping a key after a passphrase change or key removal asks for its PIN
+- A saved payoff plan in a backup is limited to 100,000 records, and a backup may hold at most 64 MB once unpacked
+
 ## 1.1.3
 
 Security fixes from a code review.

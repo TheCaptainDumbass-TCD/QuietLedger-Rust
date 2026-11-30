@@ -51,6 +51,8 @@ pub struct AppState {
     pub picked: Mutex<Picked>,
     pub attempts: Mutex<Attempts>,
     pub rotation: Mutex<Option<Rotation>>,
+    /// Keys added before unlocking needed the key's PIN were dropped at this unlock.
+    pub keys_dropped: Mutex<bool>,
 }
 
 /// Wrong authenticator or recovery codes. After a few, each try waits longer,
@@ -276,8 +278,10 @@ pub struct AuthStatus {
     /// "locked", "code" or "open"
     state: &'static str,
     has_security_key: bool,
-    /// A security key opened this session.
+    /// A security key and its PIN opened this session, so a new passphrase needs no old one.
     unlocked_by_key: bool,
+    /// Keys added before unlocking needed the PIN were removed and must be added again.
+    keys_dropped: bool,
     has_totp: bool,
     recovery_codes_left: usize,
     dev_build: bool,
@@ -306,6 +310,7 @@ pub fn auth_status(state: State<'_, AppState>) -> AuthStatus {
         has_totp: vault.as_ref().is_some_and(|v| v.has_totp()),
         recovery_codes_left: vault.as_ref().map_or(0, |v| v.recovery_codes_left()),
         dev_build: cfg!(feature = "dev-unlock"),
+        keys_dropped: *state.keys_dropped.lock().unwrap_or_else(|e| e.into_inner()),
     }
 }
 
@@ -354,6 +359,10 @@ fn opened(
 ) -> CmdResult<AuthStatus> {
     let (mut vault, unlocked, store) = open_store(&state, vault, unlocked, retry)?;
     check_vault(&state.vault_path(), &mut vault, &unlocked, &store)?;
+    if vault.drop_keys_without_pin(&unlocked) > 0 {
+        save_vault(&state.vault_path(), &vault, &store)?;
+        *state.keys_dropped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
     let store = Box::new(store);
     *session(&state) = if vault.has_totp() {
         Session::AwaitingCode { vault, store, unlocked }
@@ -370,13 +379,14 @@ async fn with_key<T: Send + 'static>(f: impl FnOnce() -> Result<T, ql_fido::Fido
 }
 
 #[tauri::command]
-pub async fn unlock_with_key(state: State<'_, AppState>) -> CmdResult<AuthStatus> {
+pub async fn unlock_with_key(state: State<'_, AppState>, pin: Option<String>) -> CmdResult<AuthStatus> {
     let vault = Vault::load(&state.vault_path()).map_err(err)?;
     let keys: Vec<(Vec<u8>, [u8; 32])> =
         vault.security_keys().iter().map(|k| (k.credential_id_bytes(), k.hmac_salt_bytes())).collect();
+    let pin = pin.map(zeroize::Zeroizing::new);
     let out = with_key(move || {
         let enrolled: Vec<_> = keys.iter().map(|(id, salt)| ql_fido::Enrolled { credential_id: id, salt: *salt }).collect();
-        ql_fido::output(&enrolled)
+        ql_fido::output(&enrolled, pin)
     })
     .await?;
     if !matches!(*session(&state), Session::Locked) {
@@ -428,16 +438,18 @@ pub async fn add_security_key(
     let pin = pin.filter(|p| !p.is_empty()).map(zeroize::Zeroizing::new);
     let (key, out) = with_key(move || {
         let ids: Vec<&[u8]> = exclude.iter().map(|id| id.as_slice()).collect();
-        let id = ql_fido::enroll(&ids, pin)?;
+        let id = ql_fido::enroll(&ids, pin.clone())?;
         let key = ql_auth::vault::SecurityKey::new(&label, &id);
-        let out = ql_fido::output(&[ql_fido::Enrolled { credential_id: &id, salt: key.hmac_salt_bytes() }])?;
+        let out = ql_fido::output(&[ql_fido::Enrolled { credential_id: &id, salt: key.hmac_salt_bytes() }], pin)?;
         Ok((key, out))
     })
     .await?;
-    with_vault(&state, |vault, unlocked| {
+    let list = with_vault(&state, |vault, unlocked| {
         vault.add_security_key(unlocked, &passphrase, key, &out.secret).map_err(err)?;
         Ok(key_list(vault))
-    })
+    })?;
+    *state.keys_dropped.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    Ok(list)
 }
 
 /// Starts removing a key. Needs the passphrase, because the database key
@@ -460,7 +472,7 @@ pub async fn remove_security_key(state: State<'_, AppState>, credential_id: Stri
 
 /// Touch one key so it keeps working after the database key changes.
 #[tauri::command]
-pub async fn keep_security_key(state: State<'_, AppState>, credential_id: String) -> CmdResult<()> {
+pub async fn keep_security_key(state: State<'_, AppState>, credential_id: String, pin: Option<String>) -> CmdResult<()> {
     let removing = rotation(&state).as_ref().ok_or(NO_ROTATION)?.removing.clone();
     if removing.as_deref() == Some(credential_id.as_str()) {
         return Err("That key is the one being removed.".into());
@@ -471,7 +483,8 @@ pub async fn keep_security_key(state: State<'_, AppState>, credential_id: String
         Ok((key.credential_id_bytes(), key.hmac_salt_bytes()))
     })?;
     let wanted = id.clone();
-    let out = with_key(move || ql_fido::output(&[ql_fido::Enrolled { credential_id: &wanted, salt }])).await?;
+    let pin = pin.map(zeroize::Zeroizing::new);
+    let out = with_key(move || ql_fido::output(&[ql_fido::Enrolled { credential_id: &wanted, salt }], pin)).await?;
     with_vault_read(&state, |vault, unlocked| {
         if out.credential_id != id || vault.unlock_with_key(&id, &out.secret).map_err(err)?.database_key() != unlocked.database_key() {
             return Err(err(VaultError::UnknownSecurityKey));
@@ -1130,46 +1143,23 @@ pub fn recovery_regenerate(state: State<'_, AppState>, code: String) -> CmdResul
     lock_if_too_many(&state, out)
 }
 
-/// Starts a passphrase change. Needs the current passphrase, or, when it is
-/// forgotten, a check of an added security key's PIN. Returns the security
-/// keys, which are touched next so they keep working.
+/// Starts a passphrase change. Needs the current passphrase, unless a security
+/// key and its PIN opened the ledger, which is how a forgotten passphrase is
+/// replaced. Returns the security keys, which are touched next so they keep working.
 #[tauri::command]
-pub async fn change_passphrase(
-    state: State<'_, AppState>,
-    current: String,
-    use_key_pin: Option<bool>,
-    pin: Option<String>,
-    new: String,
-    confirm: String,
-) -> CmdResult<Vec<KeyInfo>> {
+pub async fn change_passphrase(state: State<'_, AppState>, current: String, new: String, confirm: String) -> CmdResult<Vec<KeyInfo>> {
     if new != confirm {
         return Err("The two new passphrases do not match.".into());
     }
     if new.chars().count() < ql_auth::vault::MIN_PASSPHRASE_LENGTH {
         return Err(err(VaultError::PassphraseTooShort));
     }
-    let keys = if use_key_pin == Some(true) {
-        let enrolled: Vec<(Vec<u8>, [u8; 32])> = with_vault_read(&state, |vault, _| {
-            Ok(vault.security_keys().iter().map(|k| (k.credential_id_bytes(), k.hmac_salt_bytes())).collect())
-        })?;
-        let pin = pin.filter(|p| !p.is_empty()).map(zeroize::Zeroizing::new);
-        let id = with_key(move || {
-            let list: Vec<_> = enrolled.iter().map(|(id, salt)| ql_fido::Enrolled { credential_id: id, salt: *salt }).collect();
-            ql_fido::verify_pin(&list, pin)
-        })
-        .await?;
-        with_vault_read(&state, |vault, _| {
-            if !vault.is_enrolled(&id) {
-                return Err(err(VaultError::UnknownSecurityKey));
-            }
-            Ok(key_list(vault))
-        })?
-    } else {
-        with_vault_read(&state, |vault, unlocked| {
+    let keys = with_vault_read(&state, |vault, unlocked| {
+        if !unlocked.by_security_key() {
             vault.confirm_passphrase(unlocked, &current).map_err(err)?;
-            Ok(key_list(vault))
-        })?
-    };
+        }
+        Ok(key_list(vault))
+    })?;
     *rotation(&state) = Some(Rotation { passphrase: zeroize::Zeroizing::new(new), removing: None, kept: Vec::new() });
     Ok(keys)
 }

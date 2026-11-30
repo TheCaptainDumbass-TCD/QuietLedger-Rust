@@ -397,6 +397,7 @@ pub struct PayoffPlan {
     pub total_paid_minor: i64,
     pub total_interest_minor: i64,
     pub starting_monthly_outlay_minor: i64,
+    #[serde(deserialize_with = "bounded::list")]
     pub debts: Vec<PayoffDebt>,
 }
 
@@ -621,6 +622,9 @@ mod limit_tests {
         let items = vec!["{}"; MAX_RECORDS_PER_LIST].join(",");
         let json = format!("{{\"debts\":[{items}]}}");
         assert_eq!(serde_json::from_str::<BackupFile>(&json).unwrap().debts.len(), MAX_RECORDS_PER_LIST);
+        let items = vec!["{}"; MAX_RECORDS_PER_LIST + 1].join(",");
+        let json = format!("{{\"payoff\":{{\"with_rollover\":{{\"debts\":[{items}]}}}}}}");
+        assert!(serde_json::from_str::<BackupFile>(&json).is_err(), "the saved payoff plan is limited too");
     }
 
     #[test]
