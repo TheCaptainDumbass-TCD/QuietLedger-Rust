@@ -13,7 +13,7 @@ ql-core = { path = "../ql-core" }
 aes-gcm = "0.10"
 flate2 = "1"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-rand = "0.8"
+rand = { version = "0.8", features = ["min_const_gen"] }
 rsa = { version = "0.9", features = ["sha2", "pem"] }
 serde_json = "1"
 sha2 = "0.10"

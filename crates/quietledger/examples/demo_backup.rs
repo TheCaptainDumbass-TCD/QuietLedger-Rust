@@ -127,12 +127,6 @@ fn main() {
     std::fs::write(&out, &bytes).expect("write");
 
     let back = ql_backup::parse(&ql_backup::read_passphrase(&std::fs::read(&out).unwrap(), PASSPHRASE).unwrap()).unwrap();
-    let t = ql_core::ledger::Totals::of(&back);
-    println!("wrote {out} ({} bytes)", bytes.len());
-    println!(
-        "debts {} expenses {} savings {} lots {} holdings {}",
-        back.debts.len(), back.recurring_expenses.len(), back.savings_accounts.len(), back.metal_lots.len(), back.holdings.len()
-    );
-    println!("owed {} savings {} investments {} metals {} net worth {} months {:.2}",
-        t.total_owed, t.total_savings, t.total_investments, t.metals_value(), t.net_worth(), t.months_covered());
+    assert!(back == file, "the backup did not read back the same");
+    println!("wrote {out}, and it reads back the same");
 }
