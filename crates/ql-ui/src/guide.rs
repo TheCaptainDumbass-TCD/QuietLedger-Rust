@@ -12,22 +12,25 @@ fn section(title: &'static str, items: &'static [&'static str]) -> impl IntoView
 const START: &[&str] = &[
     "QuietLedger keeps your ledger in one encrypted file on this computer. It has no account, no cloud and no bank logins.",
     "The first time it opens, choose a passphrase of at least 10 characters. It encrypts the ledger and is asked for each time the app opens.",
-    "There is no way to reset a forgotten passphrase unless you have added a security key. If you forget the passphrase and lose every key, only a restore from your own backup gets your data back.",
+    "There is no way to reset a forgotten passphrase unless you have added a security key and kept your recovery codes. Without them, only a restore from your own backup gets your data back.",
     "Make a backup on Import and export after your first changes and keep a copy off this computer.",
     "To try the app with made-up data, open samples/demo-ledger.qlbk from the source code on Import and export. Its passphrase is quietledger-demo.",
 ];
 
 const UNLOCK: &[&str] = &[
     "Passphrase: with no security key added, type the passphrase and click Unlock.",
-    "Security key: add a YubiKey or other FIDO2 key in Settings with your passphrase and the key's PIN, then touch it twice when it blinks. The key must have a PIN set. On Windows, Windows shows its own window for the touch and asks for the key's PIN there. After that the app asks for the key's PIN and a touch when it opens.",
-    "Keys added before 1.1.4 opened the ledger with a touch alone. 1.1.4 removes them the first time it opens, so add each key again in Settings.",
-    "Spare key: add a second key the same way and keep it somewhere safe. Either key opens the ledger. Only one key can be plugged in while you add one.",
-    "Use my passphrase instead: on the unlock screen, for when the key is not with you. The passphrase always keeps working.",
-    "Forgot the passphrase: unlock with your key and its PIN, then set a new one in Settings under Change passphrase. The old one is not needed after a key unlock.",
-    "Changing the passphrase or removing a key changes the key that encrypts the ledger. Touch each security key you want to keep when asked. Any key you skip is removed. An old copy of the vault file stops working.",
-    "Authenticator app: turn it on in Settings and scan the code. After the passphrase or the key, the app asks for the 6 digit code. Each code works once. After a few wrong codes each try waits longer, and 10 wrong codes lock the ledger again.",
+    "Security key: add a YubiKey or other FIDO2 key in Settings with your passphrase and the key's PIN, then touch it each time it blinks. Adding takes three touches. The key must have a PIN set. On Windows, Windows shows its own window for the touch and asks for the key's PIN there.",
+    "With a key added, unlocking needs the passphrase and the key with its PIN. The passphrase alone opens nothing, not even with a copy of the data folder outside QuietLedger. A key whose PIN does not change its secret cannot be added.",
+    "Adding the first key changes the key that encrypts the ledger and gives you 8 new recovery codes. Save them in your password manager or print them.",
+    "Keys added before 1.1.5 opened the ledger without the passphrase. 1.1.5 removes them the first time it opens and changes the key that encrypts the ledger, so add each key again in Settings.",
+    "Spare key: add a second key the same way and keep it somewhere safe. Either key works with the passphrase. Only one key can be plugged in while you add one.",
+    "I lost my key: on the unlock screen, enter the passphrase and a recovery code. The code is used up. Then remove the lost key in Settings.",
+    "I forgot my passphrase: on the unlock screen, enter a recovery code and a new passphrase, then the key's PIN and a touch. The code is used up, the key that encrypts the ledger changes and any other keys must be added again.",
+    "Changing the passphrase always needs the current one. Changing it or removing a key changes the key that encrypts the ledger. Touch each security key you want to keep when asked. Any key you skip is removed. An old copy of the vault file stops working.",
+    "Authenticator app: turn it on in Settings and scan the code. After unlocking, the app asks for the 6 digit code. Each code works once. After a few wrong codes each try waits longer, and 10 wrong codes lock the ledger again.",
+    "The authenticator code guards QuietLedger's own unlock screen. It cannot encrypt anything, since the app has to keep its secret. Add a security key for protection that holds outside the app.",
     "To change to a new authenticator, turn the current one off with a code from it, then set up the new one.",
-    "Recovery codes: you get 8 when you turn on the authenticator. Each one replaces a code once if you lose your phone. Save them in your password manager or print them.",
+    "Recovery codes: you get 8 when you add your first key or turn on the authenticator. Each one works once, in place of an authenticator code, a lost key or a forgotten passphrase. Making new ones stops the old ones.",
     "Lock: the Lock button at the bottom of the sidebar closes the ledger right away.",
 ];
 

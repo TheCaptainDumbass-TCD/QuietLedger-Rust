@@ -19,14 +19,14 @@ pub fn Settings() -> impl IntoView {
     let new = RwSignal::new(String::new());
     let confirm = RwSignal::new(String::new());
     let has_totp = move || ctx.auth.with(|a| a.has_totp);
-    let by_key = move || ctx.auth.with(|a| a.unlocked_by_key);
+    let needs_key = move || ctx.auth.with(|a| a.needs_key);
     let keys = RwSignal::new(Vec::<KeyInfo>::new());
     let key_label = RwSignal::new(String::new());
     let key_pass = RwSignal::new(String::new());
     let key_pin = RwSignal::new(String::new());
     let on_windows = move || info.with(|i| i.platform.starts_with("windows"));
     let keep_pin = RwSignal::new(String::new());
-    let keys_dropped = move || ctx.auth.with(|a| a.keys_dropped);
+    let keys_dropped = move || ctx.auth.with(|a| a.keys_dropped.clone());
     let removing = RwSignal::new(None::<KeyInfo>);
     let remove_pass = RwSignal::new(String::new());
     let to_keep = RwSignal::new(None::<Vec<KeyInfo>>);
@@ -56,15 +56,18 @@ pub fn Settings() -> impl IntoView {
     });
     let add_key = move |_| {
         let fut = api::add_security_key(key_pass.get_untracked(), key_label.get_untracked(), key_pin.get_untracked());
-        ctx.run("Touch your security key when it blinks. It needs two touches.", fut, move |list| {
-            let spare = list.len() == 1;
-            keys.set(list);
+        ctx.run("Touch your security key each time it blinks. It needs three touches.", fut, move |added| {
+            let spare = added.keys.len() == 1;
+            keys.set(added.keys);
             key_label.set(String::new());
             key_pass.set(String::new());
             key_pin.set(String::new());
+            if !added.recovery_codes.is_empty() {
+                codes.set(Some(added.recovery_codes));
+            }
             ctx.reload_auth();
             ctx.notice.set(Some(if spare {
-                "Security key added. Add a second key as a spare and keep it somewhere safe.".into()
+                "Security key added. From now on, unlocking needs the passphrase and the key. Add a second key as a spare and keep it somewhere safe.".into()
             } else {
                 "Security key added.".into()
             }));
@@ -129,14 +132,15 @@ pub fn Settings() -> impl IntoView {
         });
     };
     let regenerate = move |_| {
-        ctx.run("Making new recovery codes", api::recovery_regenerate(code.get_untracked()), move |list| {
+        ctx.run("Making new recovery codes", api::recovery_regenerate(code.get_untracked(), key_pass.get_untracked()), move |list| {
             code.set(String::new());
+            key_pass.set(String::new());
             codes.set(Some(list));
             ctx.reload_auth();
         });
     };
     let pass_reason = move || {
-        if current.get().is_empty() && !by_key() {
+        if current.get().is_empty() {
             Some("Enter your current passphrase.".to_string())
         } else if new.get().chars().count() < MIN_PASSPHRASE {
             Some(format!("Use at least {MIN_PASSPHRASE} characters."))
@@ -163,7 +167,10 @@ pub fn Settings() -> impl IntoView {
             <div class="card">
                 <h2>"Authenticator app"</h2>
                 <Show when=has_totp fallback=move || view! {
-                    <p class="muted small">"Ask for a 6 digit code from an authenticator app after your passphrase. You get 8 recovery codes in case you lose the phone."</p>
+                    <p class="muted small">"Ask for a 6 digit code from an authenticator app after unlocking. You get 8 recovery codes in case you lose the phone."</p>
+                    <Show when=move || !needs_key()>
+                        <p class="notice small">"Without a security key, the code guards only QuietLedger's own unlock screen. Anyone with your passphrase and a copy of the data folder can read the ledger without it. Add a security key so the passphrase alone opens nothing."</p>
+                    </Show>
                     <button class="btn primary" on:click=begin>"Set up"</button>
                 }>
                     <p>{move || format!("On. {} recovery codes left.", ctx.auth.with(|a| a.recovery_codes_left))}</p>
@@ -178,11 +185,9 @@ pub fn Settings() -> impl IntoView {
             </div>
             <div class="card">
                 <h2>"Security key"</h2>
-                <p class="muted small">"Unlock with the PIN and a touch of a YubiKey or other FIDO2 key instead of typing the passphrase. The key must have a PIN set. The authenticator code is still asked for if it is on. The passphrase keeps working if a key is lost, so add a second key as a spare."</p>
-                <p class="notice small">"If you forget the passphrase and lose every key, only a restore from your own backup gets your data back."</p>
-                <Show when=keys_dropped>
-                    <p class="notice small">"Your security keys were removed because unlocking now needs each key's PIN as well as a touch. Add them again below."</p>
-                </Show>
+                <p class="muted small">"With a YubiKey or other FIDO2 key added, unlocking needs the passphrase and the key with its PIN, so the passphrase alone opens nothing, even outside QuietLedger. The key must have a PIN set. Adding the first key changes the database key and gives you 8 recovery codes. A code and the passphrase replace a lost key. A code and a key replace a forgotten passphrase. Add a second key as a spare."</p>
+                <p class="notice small">"If you lose the passphrase and every recovery code, or every key and every recovery code, only a restore from your own backup gets your data back."</p>
+                {move || keys_dropped().map(|note| view! { <p class="notice small">{note}</p> })}
                 <Show when=move || !keys.with(|k| k.is_empty())>
                     <table class="table">
                         <For each=move || keys.get() key=|k| (k.credential_id.clone(), k.label.clone()) let:k>
@@ -206,16 +211,19 @@ pub fn Settings() -> impl IntoView {
                 <div class="toolbar">
                     <button class="btn primary" on:click=add_key disabled=move || key_reason().is_some() || ctx.busy.get().is_some()
                         title=move || key_reason().unwrap_or_default()>"Add security key"</button>
+                    <Show when=move || needs_key() && !has_totp()>
+                        <button class="btn" on:click=regenerate disabled=move || key_pass.get().is_empty() || ctx.busy.get().is_some()
+                            title=move || if key_pass.get().is_empty() { "Enter your passphrase first." } else { "" }>"New recovery codes"</button>
+                    </Show>
                 </div>
+                <Show when=needs_key>
+                    <p class="muted small">{move || format!("{} recovery codes left.", ctx.auth.with(|a| a.recovery_codes_left))}</p>
+                </Show>
             </div>
             <div class="card">
                 <h2>"Change passphrase"</h2>
-                <Show when=by_key fallback=move || view! {
-                    <input class="input" type="password" placeholder="Current passphrase" prop:value=move || current.get() on:input=move |ev| current.set(event_target_value(&ev)) />
-                    <p class="muted small">"Forgot it? Lock, unlock with your security key and its PIN, then come back here."</p>
-                }>
-                    <p class="muted small">"You unlocked with your security key and its PIN, so the current passphrase is not needed."</p>
-                </Show>
+                <input class="input" type="password" placeholder="Current passphrase" prop:value=move || current.get() on:input=move |ev| current.set(event_target_value(&ev)) />
+                <p class="muted small">"Forgot it? Lock, then choose I forgot my passphrase. That needs a security key and a recovery code."</p>
                 <input class="input" type="password" placeholder="New passphrase" prop:value=move || new.get() on:input=move |ev| new.set(event_target_value(&ev)) />
                 <input class="input" type="password" placeholder="Type it again" prop:value=move || confirm.get() on:input=move |ev| confirm.set(event_target_value(&ev)) />
                 <div class="toolbar">
@@ -272,6 +280,9 @@ pub fn Settings() -> impl IntoView {
         {move || removing.get().map(|k| view! {
             <Modal title=format!("Remove {}", k.label)>
                 <p class="small">"Enter your passphrase to remove this key. The database key changes, so this key and any old copy of the vault file stop working. You then touch each other key you want to keep."</p>
+                <Show when=move || keys.with(|k| k.len() == 1)>
+                    <p class="notice small">"This is your last key. After it is removed, the passphrase alone opens the ledger again."</p>
+                </Show>
                 <input class="input" type="password" placeholder="Your passphrase" prop:value=move || remove_pass.get() on:input=move |ev| remove_pass.set(event_target_value(&ev)) />
                 <div class="modal-actions">
                     <button class="btn" on:click=move |_| removing.set(None)>"Cancel"</button>
@@ -322,7 +333,7 @@ pub fn Settings() -> impl IntoView {
         })}
         {move || codes.get().map(|list| view! {
             <Modal title="Recovery codes".into()>
-                <p class="small">"Each code unlocks the ledger once if you lose your authenticator. Write them down or print them now. They will not be shown again."</p>
+                <p class="small">"Each code works once in place of an authenticator code. With a security key added, a code and the passphrase replace a lost key, and a code and a key replace a forgotten passphrase. Any older codes no longer work. Write them down or print them now. They will not be shown again."</p>
                 <div class="codes mono">{list.clone().into_iter().map(|c| view! { <span>{c}</span> }).collect_view()}</div>
                 <p class="muted small">"You can paste them into a note in your password manager or authenticator app. Clipboard history apps may keep a copy, so clear it afterward."</p>
                 {move || codes_status.get().map(|r| match r {

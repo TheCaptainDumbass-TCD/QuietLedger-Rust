@@ -4,6 +4,19 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 1.1.5
+
+With a security key added, the passphrase alone no longer opens the ledger.
+
+- Every copy of the ledger key needs the passphrase and a security key with its PIN. Someone who learns the passphrase cannot open the ledger, even with a copy of the data folder outside QuietLedger
+- Adding the first key changes the key that encrypts the ledger and gives you 8 recovery codes. A code and the passphrase replace a lost key. A code and a key replace a forgotten passphrase. Each code works once
+- Recovery codes are now 16 characters, so they hold up when the passphrase is known
+- I lost my key and I forgot my passphrase are on the unlock screen. A forgotten passphrase is no longer replaced in Settings after a key unlock
+- Changing the passphrase always needs the current one
+- A key whose PIN does not change its secret cannot be added, since its PIN would not protect the ledger. Adding a key takes three touches
+- Keys added in 1.1.4 opened the ledger without the passphrase. They are removed the first time 1.1.5 opens the ledger, and the key that encrypts the ledger changes, so an old copy of the vault file with those keys no longer opens it. Add each key again in Settings
+- Without a security key, the authenticator code guards only QuietLedger's own unlock screen. Settings and the guide now say so
+
 ## 1.1.4
 
 Security keys now need their PIN.

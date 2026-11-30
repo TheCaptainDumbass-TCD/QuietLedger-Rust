@@ -30,7 +30,9 @@ pub struct AuthStatus {
     #[serde(default)]
     pub dev_build: bool,
     #[serde(default)]
-    pub keys_dropped: bool,
+    pub needs_key: bool,
+    #[serde(default)]
+    pub keys_dropped: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -122,13 +124,24 @@ pub struct KeyInfo {
     pub credential_id: String,
 }
 
-pub async fn unlock_with_key(pin: String) -> Result<AuthStatus, String> {
-    invoke("unlock_with_key", json!({ "pin": pin })).await
+pub async fn unlock_with_key(passphrase: String, pin: String) -> Result<AuthStatus, String> {
+    invoke("unlock_with_key", json!({ "passphrase": passphrase, "pin": pin })).await
+}
+pub async fn unlock_with_recovery(passphrase: String, code: String) -> Result<AuthStatus, String> {
+    invoke("unlock_with_recovery", json!({ "passphrase": passphrase, "code": code })).await
+}
+pub async fn reset_passphrase(code: String, new: String, confirm: String, pin: String) -> Result<AuthStatus, String> {
+    invoke("reset_passphrase", json!({ "code": code, "new": new, "confirm": confirm, "pin": pin })).await
 }
 pub async fn security_keys() -> Result<Vec<KeyInfo>, String> {
     invoke("security_keys", NoArgs {}).await
 }
-pub async fn add_security_key(passphrase: String, label: String, pin: String) -> Result<Vec<KeyInfo>, String> {
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct KeyAdded {
+    pub keys: Vec<KeyInfo>,
+    pub recovery_codes: Vec<String>,
+}
+pub async fn add_security_key(passphrase: String, label: String, pin: String) -> Result<KeyAdded, String> {
     invoke("add_security_key", json!({ "passphrase": passphrase, "label": label, "pin": pin })).await
 }
 pub async fn remove_security_key(credential_id: String, passphrase: String) -> Result<Vec<KeyInfo>, String> {
@@ -188,8 +201,8 @@ pub async fn totp_enable(secret: String, code: String) -> Result<Vec<String>, St
     invoke("totp_enable", json!({ "secret": secret, "code": code })).await
 }
 pub async fn totp_disable(code: String) -> Result<(), String> { invoke("totp_disable", json!({ "code": code })).await }
-pub async fn recovery_regenerate(code: String) -> Result<Vec<String>, String> {
-    invoke("recovery_regenerate", json!({ "code": code })).await
+pub async fn recovery_regenerate(code: String, passphrase: String) -> Result<Vec<String>, String> {
+    invoke("recovery_regenerate", json!({ "code": code, "passphrase": passphrase })).await
 }
 pub async fn change_passphrase(current: String, new: String, confirm: String) -> Result<Vec<KeyInfo>, String> {
     invoke("change_passphrase", json!({ "current": current, "new": new, "confirm": confirm })).await

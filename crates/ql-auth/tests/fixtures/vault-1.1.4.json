@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "kdf": {
+    "memory_kib": 64,
+    "iterations": 1,
+    "parallelism": 1
+  },
+  "salt": "f6e61219ffd19c2e137948b7dfe29eba",
+  "wraps": [
+    {
+      "security_key": null,
+      "database_key": "292919b6032af9d89eb8f14bde56ae33da5fb879eb22748b2a4faf39c9325bfa6a606978486e9262d938fee5c404df17ae7392db314446627ea3ab02"
+    },
+    {
+      "security_key": {
+        "label": "Fixture key",
+        "credential_id": "666978747572652d6b65792d313134",
+        "hmac_salt": "e7f23f81b8f89ace8382c80ae1c3acf9bd6a7aca0b8ce6ea217434b07750360b",
+        "pin_verified": true
+      },
+      "database_key": "b03f65c6401fd193495fa5f476129aa30a5e4aa9a6134cc7a3329d1e09376da0b687040ec05447b7e7d57bb57872562fcd50dcf1409715db76581153"
+    }
+  ],
+  "totp": null,
+  "recovery": [],
+  "seal": "ec5688c24551330dfdeb9d84cb03e1c39ed42f8f15d80d84a0ba90f7c0d885b4"
+}

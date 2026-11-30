@@ -96,6 +96,29 @@ pub fn output(keys: &[Enrolled<'_>], pin: Option<Zeroizing<String>>) -> Result<O
     Ok(Output { credential_id: key.credential_id.to_vec(), secret })
 }
 
+/// The output of a credential just added, asked for with a touch and no PIN,
+/// only to check that it differs from the output with the PIN.
+pub fn output_without_pin(key: &Enrolled<'_>) -> Result<Output, FidoError> {
+    let dev = device()?;
+    let challenge = random::<32>();
+    let args = GetAssertionArgsBuilder::new(RP_ID, &challenge)
+        .credential_id(key.credential_id)
+        .without_pin_and_uv()
+        .extensions(&[Gext::HmacSecret(Some(key.salt))])
+        .build();
+    let signed = dev.get_assertion_with_args(&args).map_err(map_error)?;
+    let assertion = signed.into_iter().next().ok_or(FidoError::NoHmacSecret)?;
+    let secret = assertion
+        .extensions
+        .iter()
+        .find_map(|e| match e {
+            Gext::HmacSecret(Some(out)) => Some(Zeroizing::new(*out)),
+            _ => None,
+        })
+        .ok_or(FidoError::NoHmacSecret)?;
+    Ok(Output { credential_id: key.credential_id.to_vec(), secret })
+}
+
 /// Finds which enrolled credential the plugged in key holds, with a silent check and no touch.
 fn find<'k, 'a>(dev: &FidoKeyHid, keys: &'k [Enrolled<'a>]) -> Result<&'k Enrolled<'a>, FidoError> {
     if keys.is_empty() {

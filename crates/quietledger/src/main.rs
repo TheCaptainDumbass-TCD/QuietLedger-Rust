@@ -42,6 +42,8 @@ fn main() {
             commands::create_ledger,
             commands::unlock,
             commands::unlock_with_key,
+            commands::unlock_with_recovery,
+            commands::reset_passphrase,
             commands::security_keys,
             commands::add_security_key,
             commands::remove_security_key,

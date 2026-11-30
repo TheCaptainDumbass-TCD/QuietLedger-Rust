@@ -51,8 +51,8 @@ pub struct AppState {
     pub picked: Mutex<Picked>,
     pub attempts: Mutex<Attempts>,
     pub rotation: Mutex<Option<Rotation>>,
-    /// Keys added before unlocking needed the key's PIN were dropped at this unlock.
-    pub keys_dropped: Mutex<bool>,
+    /// Why security keys were removed at this unlock, to show in Settings.
+    pub keys_dropped: Mutex<Option<&'static str>>,
 }
 
 /// Wrong authenticator or recovery codes. After a few, each try waits longer,
@@ -191,19 +191,63 @@ fn open_store(
     }
 }
 
-/// Checks an authenticator or recovery code under the attempt limit.
-fn check_code(state: &AppState, vault: &mut Vault, unlocked: &Unlocked, code: &str) -> CmdResult<()> {
+/// Runs a check of an authenticator or recovery code under the attempt limit.
+fn code_attempt<T>(state: &AppState, check: impl FnOnce() -> Result<T, VaultError>) -> CmdResult<T> {
     let mut attempts = state.attempts.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     attempts.check(now)?;
-    match vault.check_second_factor(unlocked, code, now_seconds()) {
-        Ok(()) => {
+    match check() {
+        Ok(out) => {
             *attempts = Attempts::default();
-            Ok(())
+            Ok(out)
         }
         Err(VaultError::WrongCode) if attempts.failed(now) => Err(TOO_MANY_CODES.into()),
         Err(e) => Err(err(e)),
     }
+}
+
+/// Checks an authenticator or recovery code under the attempt limit.
+fn check_code(state: &AppState, vault: &mut Vault, unlocked: &Unlocked, code: &str) -> CmdResult<()> {
+    code_attempt(state, || vault.check_second_factor(unlocked, code, now_seconds()))
+}
+
+/// Saves a rotated vault and re-encrypts the database under its new key. The
+/// new vault waits in vault.json.next until the database has its new key, so
+/// a crash in between is finished at the next unlock.
+fn apply_rotation(
+    state: &AppState,
+    store: &Store,
+    rotated: (Vault, Unlocked),
+    vault: &mut Vault,
+    unlocked: &mut Unlocked,
+) -> CmdResult<()> {
+    let (new_vault, new_unlocked) = rotated;
+    let tag = new_vault.seal_tag().ok_or("The vault is not sealed.")?.to_string();
+    let next = state.vault_next_path();
+    new_vault.save(&next).map_err(err)?;
+    store.set_setting(VAULT_SEAL_PENDING, &tag).map_err(err)?;
+    store.change_key(new_unlocked.database_key()).map_err(err)?;
+    std::fs::rename(&next, state.vault_path()).map_err(err)?;
+    store.set_setting(VAULT_SEAL, &tag).map_err(err)?;
+    store.set_setting(VAULT_SEAL_PENDING, "").map_err(err)?;
+    *vault = new_vault;
+    *unlocked = new_unlocked;
+    Ok(())
+}
+
+const OLD_KEYS_REMOVED: &str = "Your security keys were removed, because each key now needs the passphrase with it. Add them again below.";
+const OTHER_KEYS_REMOVED: &str = "The passphrase was reset, so your other security keys were removed. Add them again below.";
+
+/// Keys added before 1.1.5 opened the ledger without the passphrase. They are
+/// removed with a new database key, so an old copy of vault.json with them in
+/// it no longer opens the database.
+fn remove_old_keys(state: &AppState, store: &Store, passphrase: &str, vault: &mut Vault, unlocked: &mut Unlocked) -> CmdResult<bool> {
+    if !vault.has_old_keys() {
+        return Ok(false);
+    }
+    let (new_vault, new_unlocked, _) = vault.rotate(unlocked, passphrase, &[], None).map_err(err)?;
+    apply_rotation(state, store, (new_vault, new_unlocked), vault, unlocked)?;
+    Ok(true)
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -278,10 +322,12 @@ pub struct AuthStatus {
     /// "locked", "code" or "open"
     state: &'static str,
     has_security_key: bool,
-    /// A security key and its PIN opened this session, so a new passphrase needs no old one.
+    /// A security key and its PIN helped open this session.
     unlocked_by_key: bool,
-    /// Keys added before unlocking needed the PIN were removed and must be added again.
-    keys_dropped: bool,
+    /// The passphrase alone no longer opens the ledger.
+    needs_key: bool,
+    /// Why security keys were removed at this unlock.
+    keys_dropped: Option<&'static str>,
     has_totp: bool,
     recovery_codes_left: usize,
     dev_build: bool,
@@ -303,6 +349,7 @@ pub fn auth_status(state: State<'_, AppState>) -> AuthStatus {
             Session::Open { .. } => "open",
         },
         has_security_key: vault.as_ref().is_some_and(|v| v.has_security_keys()),
+        needs_key: vault.as_ref().is_some_and(|v| v.is_keyed()),
         unlocked_by_key: match &*s {
             Session::Open { unlocked, .. } | Session::AwaitingCode { unlocked, .. } => unlocked.by_security_key(),
             Session::Locked => false,
@@ -346,25 +393,33 @@ pub async fn unlock(
     }
     #[cfg(not(feature = "dev-unlock"))]
     let _ = (app, remember);
-    opened(state, vault, unlocked, |v| v.unlock(&passphrase))
+    opened(state, vault, unlocked, |v| v.unlock(&passphrase), Some(&passphrase), None)
 }
 
-/// After the passphrase or a key: checks the vault's seal, then asks for the
-/// authenticator code if it is on.
+/// After unlocking: checks the vault's seal, uses up the recovery code that
+/// opened it, removes keys from before 1.1.5, then asks for the authenticator
+/// code if it is on. A recovery code stands in for the authenticator code.
 fn opened(
     state: State<'_, AppState>,
     vault: Vault,
     unlocked: Unlocked,
     retry: impl Fn(&Vault) -> Result<Unlocked, VaultError>,
+    passphrase: Option<&str>,
+    recovery_code: Option<&str>,
 ) -> CmdResult<AuthStatus> {
-    let (mut vault, unlocked, store) = open_store(&state, vault, unlocked, retry)?;
+    let (mut vault, mut unlocked, store) = open_store(&state, vault, unlocked, retry)?;
     check_vault(&state.vault_path(), &mut vault, &unlocked, &store)?;
-    if vault.drop_keys_without_pin(&unlocked) > 0 {
+    if let Some(code) = recovery_code {
+        vault.use_recovery_code(&unlocked, code);
         save_vault(&state.vault_path(), &vault, &store)?;
-        *state.keys_dropped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+    if let Some(passphrase) = passphrase {
+        if remove_old_keys(&state, &store, passphrase, &mut vault, &mut unlocked)? {
+            *state.keys_dropped.lock().unwrap_or_else(|e| e.into_inner()) = Some(OLD_KEYS_REMOVED);
+        }
     }
     let store = Box::new(store);
-    *session(&state) = if vault.has_totp() {
+    *session(&state) = if vault.has_totp() && recovery_code.is_none() {
         Session::AwaitingCode { vault, store, unlocked }
     } else {
         Session::Open { vault, store, unlocked }
@@ -378,22 +433,78 @@ async fn with_key<T: Send + 'static>(f: impl FnOnce() -> Result<T, ql_fido::Fido
     tauri::async_runtime::spawn_blocking(f).await.map_err(err)?.map_err(err)
 }
 
-#[tauri::command]
-pub async fn unlock_with_key(state: State<'_, AppState>, pin: Option<String>) -> CmdResult<AuthStatus> {
-    let vault = Vault::load(&state.vault_path()).map_err(err)?;
+/// The PIN-checked output of whichever of the vault's keys is plugged in.
+async fn key_output(vault: &Vault, pin: Option<String>) -> CmdResult<ql_fido::Output> {
+    if !vault.is_keyed() {
+        return Err("This ledger has no security key that opens it. Unlock with the passphrase.".into());
+    }
     let keys: Vec<(Vec<u8>, [u8; 32])> =
         vault.security_keys().iter().map(|k| (k.credential_id_bytes(), k.hmac_salt_bytes())).collect();
     let pin = pin.map(zeroize::Zeroizing::new);
-    let out = with_key(move || {
+    with_key(move || {
         let enrolled: Vec<_> = keys.iter().map(|(id, salt)| ql_fido::Enrolled { credential_id: id, salt: *salt }).collect();
         ql_fido::output(&enrolled, pin)
     })
-    .await?;
+    .await
+}
+
+/// Unlocks with the passphrase and a security key with its PIN. Both are needed.
+#[tauri::command]
+pub async fn unlock_with_key(state: State<'_, AppState>, passphrase: String, pin: Option<String>) -> CmdResult<AuthStatus> {
+    let vault = Vault::load(&state.vault_path()).map_err(err)?;
+    let out = key_output(&vault, pin).await?;
     if !matches!(*session(&state), Session::Locked) {
         return Ok(auth_status(state));
     }
-    let unlocked = vault.unlock_with_key(&out.credential_id, &out.secret).map_err(err)?;
-    opened(state, vault, unlocked, |v| v.unlock_with_key(&out.credential_id, &out.secret))
+    let unlocked = vault.unlock_with_key(&passphrase, &out.credential_id, &out.secret).map_err(err)?;
+    opened(state, vault, unlocked, |v| v.unlock_with_key(&passphrase, &out.credential_id, &out.secret), None, None)
+}
+
+/// Unlocks with the passphrase and a recovery code, when the security key is lost.
+#[tauri::command]
+pub async fn unlock_with_recovery(state: State<'_, AppState>, passphrase: String, code: String) -> CmdResult<AuthStatus> {
+    let vault = Vault::load(&state.vault_path()).map_err(err)?;
+    let unlocked = code_attempt(&state, || vault.unlock_with_recovery(&passphrase, &code))?;
+    opened(state, vault, unlocked, |v| v.unlock_with_recovery(&passphrase, &code), None, Some(&code))
+}
+
+/// Sets a new passphrase with a security key, its PIN and a recovery code,
+/// when the passphrase is forgotten. The database key changes, and only the
+/// key used here is kept.
+#[tauri::command]
+pub async fn reset_passphrase(
+    state: State<'_, AppState>,
+    code: String,
+    new: String,
+    confirm: String,
+    pin: Option<String>,
+) -> CmdResult<AuthStatus> {
+    if new != confirm {
+        return Err("The two new passphrases do not match.".into());
+    }
+    if new.chars().count() < ql_auth::vault::MIN_PASSPHRASE_LENGTH {
+        return Err(err(VaultError::PassphraseTooShort));
+    }
+    let vault = Vault::load(&state.vault_path()).map_err(err)?;
+    let out = key_output(&vault, pin).await?;
+    if !matches!(*session(&state), Session::Locked) {
+        return Err("Lock the ledger first.".into());
+    }
+    let others = vault.security_keys().len() > 1;
+    let opens = |v: &Vault| v.unlock_with_key_and_recovery(&out.credential_id, &out.secret, &code);
+    let unlocked = code_attempt(&state, || opens(&vault))?;
+    let (mut vault, mut unlocked, store) = open_store(&state, vault, unlocked, opens)?;
+    check_vault(&state.vault_path(), &mut vault, &unlocked, &store)?;
+    vault.use_recovery_code(&unlocked, &code);
+    save_vault(&state.vault_path(), &vault, &store)?;
+    let (new_vault, new_unlocked, _) =
+        vault.rotate(&unlocked, &new, &[(out.credential_id.as_slice(), &*out.secret)], None).map_err(err)?;
+    apply_rotation(&state, &store, (new_vault, new_unlocked), &mut vault, &mut unlocked)?;
+    if others {
+        *state.keys_dropped.lock().unwrap_or_else(|e| e.into_inner()) = Some(OTHER_KEYS_REMOVED);
+    }
+    *session(&state) = Session::Open { vault, store: Box::new(store), unlocked };
+    Ok(auth_status(state))
 }
 
 #[derive(Serialize)]
@@ -415,22 +526,29 @@ pub fn security_keys(state: State<'_, AppState>) -> CmdResult<Vec<KeyInfo>> {
     with_vault(&state, |vault, _| Ok(key_list(vault)))
 }
 
-/// Adds the key that is touched. It is touched twice: once to make the
-/// credential and once to read its output, which wraps a copy of the ledger key.
+#[derive(Serialize)]
+pub struct KeyAdded {
+    keys: Vec<KeyInfo>,
+    /// New recovery codes to show once, when this was the first key.
+    recovery_codes: Vec<String>,
+}
+
+/// Adds the key that is touched. It is touched three times: to make the
+/// credential, to read its output with the PIN, which wraps a copy of the
+/// ledger key together with the passphrase, and to read it without the PIN,
+/// which must differ. The first key changes the database key and makes new
+/// recovery codes, since the passphrase alone opens nothing after it.
 #[tauri::command]
 pub async fn add_security_key(
     state: State<'_, AppState>,
     passphrase: String,
     label: String,
     pin: Option<String>,
-) -> CmdResult<Vec<KeyInfo>> {
-    let (vault, exclude) = match &*session(&state) {
-        Session::Open { vault, .. } => {
-            (vault.clone(), vault.security_keys().iter().map(|k| k.credential_id_bytes()).collect::<Vec<_>>())
-        }
-        _ => return Err("The ledger is locked.".into()),
-    };
-    vault.unlock(&passphrase).map_err(err)?;
+) -> CmdResult<KeyAdded> {
+    let exclude = with_vault_read(&state, |vault, unlocked| {
+        vault.confirm_passphrase(unlocked, &passphrase).map_err(err)?;
+        Ok(vault.security_keys().iter().map(|k| k.credential_id_bytes()).collect::<Vec<_>>())
+    })?;
     let label = match label.trim() {
         "" => format!("Security key {}", exclude.len() + 1),
         name => name.to_string(),
@@ -440,16 +558,31 @@ pub async fn add_security_key(
         let ids: Vec<&[u8]> = exclude.iter().map(|id| id.as_slice()).collect();
         let id = ql_fido::enroll(&ids, pin.clone())?;
         let key = ql_auth::vault::SecurityKey::new(&label, &id);
-        let out = ql_fido::output(&[ql_fido::Enrolled { credential_id: &id, salt: key.hmac_salt_bytes() }], pin)?;
+        let enrolled = ql_fido::Enrolled { credential_id: &id, salt: key.hmac_salt_bytes() };
+        let out = ql_fido::output(std::slice::from_ref(&enrolled), pin)?;
+        ql_fido::check_pin_binding(&enrolled, &out)?;
         Ok((key, out))
     })
     .await?;
-    let list = with_vault(&state, |vault, unlocked| {
-        vault.add_security_key(unlocked, &passphrase, key, &out.secret).map_err(err)?;
-        Ok(key_list(vault))
-    })?;
-    *state.keys_dropped.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    Ok(list)
+    let added = {
+        let mut s = session(&state);
+        let Session::Open { vault, store, unlocked } = &mut *s else {
+            return Err("The ledger is locked.".into());
+        };
+        if vault.is_keyed() {
+            vault.add_security_key(unlocked, &passphrase, key, &out.secret).map_err(err)?;
+            save_vault(&state.vault_path(), vault, store)?;
+            KeyAdded { keys: key_list(vault), recovery_codes: Vec::new() }
+        } else {
+            vault.confirm_passphrase(unlocked, &passphrase).map_err(err)?;
+            let (new_vault, new_unlocked, codes) =
+                vault.rotate(unlocked, &passphrase, &[], Some((key, &out.secret))).map_err(err)?;
+            apply_rotation(&state, store, (new_vault, new_unlocked), vault, unlocked)?;
+            KeyAdded { keys: key_list(vault), recovery_codes: codes }
+        }
+    };
+    *state.keys_dropped.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(added)
 }
 
 /// Starts removing a key. Needs the passphrase, because the database key
@@ -486,10 +619,10 @@ pub async fn keep_security_key(state: State<'_, AppState>, credential_id: String
     let pin = pin.map(zeroize::Zeroizing::new);
     let out = with_key(move || ql_fido::output(&[ql_fido::Enrolled { credential_id: &wanted, salt }], pin)).await?;
     with_vault_read(&state, |vault, unlocked| {
-        if out.credential_id != id || vault.unlock_with_key(&id, &out.secret).map_err(err)?.database_key() != unlocked.database_key() {
+        if out.credential_id != id {
             return Err(err(VaultError::UnknownSecurityKey));
         }
-        Ok(())
+        vault.check_key_output(unlocked, &id, &out.secret).map(|_| ()).map_err(err)
     })?;
     let mut r = rotation(&state);
     let r = r.as_mut().ok_or(NO_ROTATION)?;
@@ -500,7 +633,8 @@ pub async fn keep_security_key(state: State<'_, AppState>, credential_id: String
 
 /// Changes the database key, re-encrypts the database and keeps only the
 /// passphrase and the keys that were touched. An old copy of vault.json, an
-/// old passphrase or a removed key can no longer open the database.
+/// old passphrase or a removed key can no longer open the database. With no
+/// key left, the passphrase alone opens the ledger again.
 #[tauri::command]
 pub async fn finish_rotation(state: State<'_, AppState>) -> CmdResult<Vec<KeyInfo>> {
     let r = rotation(&state).take().ok_or(NO_ROTATION)?;
@@ -514,17 +648,8 @@ pub async fn finish_rotation(state: State<'_, AppState>) -> CmdResult<Vec<KeyInf
         .filter(|(c, _, _)| r.removing.as_deref() != Some(c.as_str()))
         .map(|(_, id, out)| (id.as_slice(), &**out))
         .collect();
-    let (new_vault, new_unlocked) = vault.rotate(unlocked, &r.passphrase, &keep).map_err(err)?;
-    let tag = new_vault.seal_tag().ok_or("The vault is not sealed.")?.to_string();
-    let next = state.vault_next_path();
-    new_vault.save(&next).map_err(err)?;
-    store.set_setting(VAULT_SEAL_PENDING, &tag).map_err(err)?;
-    store.change_key(new_unlocked.database_key()).map_err(err)?;
-    std::fs::rename(&next, state.vault_path()).map_err(err)?;
-    store.set_setting(VAULT_SEAL, &tag).map_err(err)?;
-    store.set_setting(VAULT_SEAL_PENDING, "").map_err(err)?;
-    *vault = new_vault;
-    *unlocked = new_unlocked;
+    let (new_vault, new_unlocked, _) = vault.rotate(unlocked, &r.passphrase, &keep, None).map_err(err)?;
+    apply_rotation(&state, store, (new_vault, new_unlocked), vault, unlocked)?;
     Ok(key_list(vault))
 }
 
@@ -1134,18 +1259,27 @@ pub fn totp_disable(state: State<'_, AppState>, code: String) -> CmdResult<()> {
     lock_if_too_many(&state, out)
 }
 
+/// New recovery codes. Needs a current authenticator code when the
+/// authenticator is on, and the passphrase otherwise.
 #[tauri::command]
-pub fn recovery_regenerate(state: State<'_, AppState>, code: String) -> CmdResult<Vec<String>> {
+pub fn recovery_regenerate(state: State<'_, AppState>, code: Option<String>, passphrase: Option<String>) -> CmdResult<Vec<String>> {
     let out = with_vault(&state, |vault, key| {
-        check_code(&state, vault, key, &code)?;
-        Ok(vault.regenerate_recovery_codes(key))
+        if vault.has_totp() {
+            check_code(&state, vault, key, code.as_deref().unwrap_or_default())?;
+        } else if vault.is_keyed() {
+            vault.confirm_passphrase(key, passphrase.as_deref().unwrap_or_default()).map_err(err)?;
+        } else {
+            return Err("Recovery codes come with the authenticator app or a security key.".into());
+        }
+        vault.regenerate_recovery_codes(key).map_err(err)
     });
     lock_if_too_many(&state, out)
 }
 
-/// Starts a passphrase change. Needs the current passphrase, unless a security
-/// key and its PIN opened the ledger, which is how a forgotten passphrase is
-/// replaced. Returns the security keys, which are touched next so they keep working.
+/// Starts a passphrase change. Always needs the current passphrase, so an
+/// unattended open ledger cannot be given a new one. A forgotten passphrase is
+/// reset on the unlock screen. Returns the security keys, which are touched
+/// next so they keep working.
 #[tauri::command]
 pub async fn change_passphrase(state: State<'_, AppState>, current: String, new: String, confirm: String) -> CmdResult<Vec<KeyInfo>> {
     if new != confirm {
@@ -1155,9 +1289,7 @@ pub async fn change_passphrase(state: State<'_, AppState>, current: String, new:
         return Err(err(VaultError::PassphraseTooShort));
     }
     let keys = with_vault_read(&state, |vault, unlocked| {
-        if !unlocked.by_security_key() {
-            vault.confirm_passphrase(unlocked, &current).map_err(err)?;
-        }
+        vault.confirm_passphrase(unlocked, &current).map_err(err)?;
         Ok(key_list(vault))
     })?;
     *rotation(&state) = Some(Rotation { passphrase: zeroize::Zeroizing::new(new), removing: None, kept: Vec::new() });
@@ -1258,7 +1390,7 @@ pub async fn refresh_holding_prices(state: State<'_, AppState>) -> CmdResult<Pri
 
 fn recovery_text(codes: &[String], made: chrono::NaiveDate) -> String {
     let mut text = format!(
-        "QuietLedger recovery codes\nMade {made}\n\nEach code unlocks the ledger once if you lose your authenticator app.\nKeep this somewhere private, such as an encrypted note or a password manager.\n\n"
+        "QuietLedger recovery codes\nMade {made}\n\nEach code works once in place of an authenticator code. With a security key added, a code also stands in for a lost key or a forgotten passphrase, never both.\nKeep this somewhere private, such as an encrypted note or a password manager.\n\n"
     );
     for c in codes {
         text.push_str(c);
@@ -1358,6 +1490,46 @@ mod auth_tests {
         save_vault(&path, &newer, &store).unwrap();
         let mut replayed = old;
         assert_eq!(check_vault(&path, &mut replayed, &u, &store), Err(err(VaultError::Tampered)), "an older copy is refused");
+    }
+
+    fn state(dir: &Path) -> AppState {
+        AppState {
+            dir: dir.to_path_buf(),
+            session: Mutex::new(Session::Locked),
+            pending: Mutex::new(None),
+            picked: Mutex::default(),
+            attempts: Mutex::default(),
+            rotation: Mutex::default(),
+            keys_dropped: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn keys_from_1_1_4_are_removed_with_a_new_database_key() {
+        const PASS: &str = "fixture passphrase 114";
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ql-auth/tests/fixtures/vault-1.1.4.json");
+        let old_copy = Vault::load(&fixture).unwrap();
+        let mut vault = old_copy.clone();
+        let mut unlocked = vault.unlock(PASS).unwrap();
+        let old_key = *unlocked.database_key();
+        let state = state(dir.path());
+        let store = Store::open(&state.db_path(), unlocked.database_key()).unwrap();
+        save_vault(&state.vault_path(), &vault, &store).unwrap();
+
+        assert!(remove_old_keys(&state, &store, PASS, &mut vault, &mut unlocked).unwrap());
+        assert!(!vault.has_security_keys());
+        assert_ne!(unlocked.database_key(), &old_key);
+        drop(store);
+        // The old copy of vault.json still holds the old key, which no longer opens the database.
+        assert_eq!(old_copy.unlock(PASS).unwrap().database_key(), &old_key);
+        assert!(matches!(Store::open(&state.db_path(), &old_key), Err(ql_store::StoreError::WrongKey)));
+        let saved = Vault::load(&state.vault_path()).unwrap();
+        let mut reopened = saved.unlock(PASS).unwrap();
+        let store = Store::open(&state.db_path(), reopened.database_key()).unwrap();
+        let mut saved = saved;
+        assert!(check_vault(&state.vault_path(), &mut saved, &reopened, &store).is_ok());
+        assert!(!remove_old_keys(&state, &store, PASS, &mut saved, &mut reopened).unwrap());
     }
 
     #[test]

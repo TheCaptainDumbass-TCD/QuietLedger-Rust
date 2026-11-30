@@ -143,6 +143,26 @@ pub fn enroll(exclude: &[&[u8]], _pin: Option<Zeroizing<String>>) -> Result<Vec<
 /// one touch is enough. Windows asks for the key's PIN in its own window, and
 /// the answer must show the key verified it.
 pub fn output(keys: &[Enrolled<'_>], _pin: Option<Zeroizing<String>>) -> Result<Output, FidoError> {
+    let (out, verified) = assertion(keys, WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED)?;
+    if !verified {
+        return Err(FidoError::PinNotChecked);
+    }
+    Ok(out)
+}
+
+/// The output of a credential just added, asked for without the PIN, only to
+/// check that it differs from the output with the PIN.
+pub fn output_without_pin(key: &Enrolled<'_>) -> Result<Output, FidoError> {
+    let one = [Enrolled { credential_id: key.credential_id, salt: key.salt }];
+    let (out, verified) = assertion(&one, WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED)?;
+    if verified {
+        return Err(FidoError::PinCheckUnclear);
+    }
+    Ok(out)
+}
+
+/// One assertion with hmac-secret output, and whether the key verified its PIN.
+fn assertion(keys: &[Enrolled<'_>], user_verification: u32) -> Result<(Output, bool), FidoError> {
     if keys.is_empty() {
         return Err(FidoError::NotEnrolled);
     }
@@ -178,7 +198,7 @@ pub fn output(keys: &[Enrolled<'_>], _pin: Option<Zeroizing<String>>) -> Result<
         opts.dwTimeoutMilliseconds = TIMEOUT_MS;
         opts.CredentialList = WEBAUTHN_CREDENTIALS { cCredentials: allowed.len() as u32, pCredentials: allowed.as_mut_ptr() };
         opts.dwAuthenticatorAttachment = WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM;
-        opts.dwUserVerificationRequirement = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
+        opts.dwUserVerificationRequirement = user_verification;
         opts.dwFlags = WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG;
         opts.pHmacSecretSaltValues = &mut values;
         let hwnd: HWND = GetForegroundWindow();
@@ -189,9 +209,7 @@ pub fn output(keys: &[Enrolled<'_>], _pin: Option<Zeroizing<String>>) -> Result<
             if a.dwVersion < WEBAUTHN_ASSERTION_VERSION_3 || a.pHmacSecret.is_null() || (*a.pHmacSecret).cbFirst != 32 || (*a.pHmacSecret).pbFirst.is_null() {
                 return Err(FidoError::NoHmacSecret);
             }
-            if !user_verified(&copy_bytes(a.pbAuthenticatorData, a.cbAuthenticatorData)?) {
-                return Err(FidoError::PinNotChecked);
-            }
+            let verified = user_verified(&copy_bytes(a.pbAuthenticatorData, a.cbAuthenticatorData)?);
             let h = &*a.pHmacSecret;
             let mut secret = Zeroizing::new([0u8; 32]);
             secret.copy_from_slice(std::slice::from_raw_parts(h.pbFirst, 32));
@@ -199,7 +217,7 @@ pub fn output(keys: &[Enrolled<'_>], _pin: Option<Zeroizing<String>>) -> Result<
             if !keys.iter().any(|k| k.credential_id == credential_id.as_slice()) {
                 return Err(FidoError::NotEnrolled);
             }
-            Ok(Output { credential_id, secret })
+            Ok((Output { credential_id, secret }, verified))
         })();
         WebAuthNFreeAssertion(signed);
         result
