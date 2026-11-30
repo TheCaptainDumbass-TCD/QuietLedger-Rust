@@ -34,16 +34,24 @@ pub fn code(secret: &[u8], unix_seconds: i64) -> String {
 
 /// Accepts the current code or one step either side. Spaces are ignored.
 pub fn verify(secret: &[u8], candidate: &str, unix_seconds: i64) -> bool {
+    verify_step(secret, candidate, unix_seconds).is_some()
+}
+
+/// As `verify`, returning the time step the code belongs to, so the caller
+/// can refuse a code that was already used.
+pub fn verify_step(secret: &[u8], candidate: &str, unix_seconds: i64) -> Option<i64> {
     let candidate: String = candidate.chars().filter(|c| !c.is_whitespace()).collect();
     if candidate.len() != DIGITS as usize || !candidate.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let step = unix_seconds.div_euclid(PERIOD_SECONDS);
-    let mut ok = 0u8;
+    let mut found = None;
     for drift in -DRIFT_WINDOWS..=DRIFT_WINDOWS {
-        ok |= code_at_step(secret, step + drift).as_bytes().ct_eq(candidate.as_bytes()).unwrap_u8();
+        if bool::from(code_at_step(secret, step + drift).as_bytes().ct_eq(candidate.as_bytes())) {
+            found = Some(step + drift);
+        }
     }
-    ok == 1
+    found
 }
 
 pub fn encode_secret(secret: &[u8]) -> String {

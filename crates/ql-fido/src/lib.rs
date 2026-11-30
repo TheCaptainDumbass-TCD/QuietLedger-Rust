@@ -39,6 +39,10 @@ pub enum FidoError {
     NoHmacSecret,
     #[error("The key request was canceled or the key was not touched in time. Try again.")]
     Canceled,
+    #[error("This version of Windows is too old for security keys. Update Windows, or unlock with the passphrase.")]
+    WindowsTooOld,
+    #[error("The key did not check a PIN. Set a PIN on the key, or use the passphrase.")]
+    PinNotChecked,
     #[error("The key refused the request.")]
     Denied,
     #[error("Security key error: {0}")]
@@ -66,12 +70,12 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
 #[cfg(not(windows))]
 mod hid;
 #[cfg(not(windows))]
-pub use hid::{enroll, output};
+pub use hid::{enroll, output, verify_pin};
 
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub use win::{enroll, output};
+pub use win::{enroll, output, verify_pin};
 
 /// True where the app asks for the key's PIN itself. Windows asks in its own window.
 pub const PIN_IN_APP: bool = cfg!(not(windows));

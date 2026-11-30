@@ -25,6 +25,30 @@ pub fn Settings() -> impl IntoView {
     let key_pass = RwSignal::new(String::new());
     let key_pin = RwSignal::new(String::new());
     let on_windows = move || info.with(|i| i.platform.starts_with("windows"));
+    let use_pin = RwSignal::new(false);
+    let pass_pin = RwSignal::new(String::new());
+    let removing = RwSignal::new(None::<KeyInfo>);
+    let remove_pass = RwSignal::new(String::new());
+    let to_keep = RwSignal::new(None::<Vec<KeyInfo>>);
+    let kept = RwSignal::new(Vec::<String>::new());
+    let done_note = RwSignal::new(String::new());
+    let finish = move || {
+        ctx.run("Changing the database key", api::finish_rotation(), move |list| {
+            keys.set(list);
+            to_keep.set(None);
+            ctx.reload_auth();
+            ctx.notice.set(Some(done_note.get_untracked()));
+        });
+    };
+    let start_keep = move |list: Vec<KeyInfo>, note: &str| {
+        done_note.set(note.to_string());
+        kept.set(Vec::new());
+        if list.is_empty() {
+            finish();
+        } else {
+            to_keep.set(Some(list));
+        }
+    };
     spawn_local(async move {
         if let Ok(list) = api::security_keys().await {
             keys.set(list);
@@ -46,10 +70,23 @@ pub fn Settings() -> impl IntoView {
             }));
         });
     };
-    let remove_key = move |id: String| {
-        ctx.run("Removing the key", api::remove_security_key(id), move |list| {
-            keys.set(list);
-            ctx.reload_auth();
+    let remove_key = move |_| {
+        let Some(k) = removing.get_untracked() else { return };
+        ctx.run("Checking the passphrase", api::remove_security_key(k.credential_id, remove_pass.get_untracked()), move |list| {
+            removing.set(None);
+            remove_pass.set(String::new());
+            start_keep(list, "Security key removed.");
+        });
+    };
+    let keep_key = move |id: String| {
+        ctx.run("Touch this key when it blinks.", api::keep_security_key(id.clone()), move |_| {
+            kept.update(|k| k.push(id));
+        });
+    };
+    let cancel_keep = move |_| {
+        to_keep.set(None);
+        spawn_local(async move {
+            let _ = api::cancel_rotation().await;
         });
     };
     let key_reason = move || {
@@ -96,8 +133,10 @@ pub fn Settings() -> impl IntoView {
         });
     };
     let pass_reason = move || {
-        if current.get().is_empty() && !by_key() {
+        if !use_pin.get() && current.get().is_empty() {
             Some("Enter your current passphrase.".to_string())
+        } else if use_pin.get() && !on_windows() && pass_pin.get().is_empty() {
+            Some("Enter your security key's PIN.".to_string())
         } else if new.get().chars().count() < MIN_PASSPHRASE {
             Some(format!("Use at least {MIN_PASSPHRASE} characters."))
         } else if new.get() != confirm.get() {
@@ -107,11 +146,22 @@ pub fn Settings() -> impl IntoView {
         }
     };
     let change = move |_| {
-        ctx.run("Changing the passphrase", api::change_passphrase(current.get_untracked(), new.get_untracked(), confirm.get_untracked()), move |_| {
+        let pin_check = use_pin.get_untracked();
+        let fut = api::change_passphrase(
+            current.get_untracked(),
+            pin_check,
+            pass_pin.get_untracked(),
+            new.get_untracked(),
+            confirm.get_untracked(),
+        );
+        let label = if pin_check { "Touch your security key when it blinks." } else { "Checking the passphrase" };
+        ctx.run(label, fut, move |list| {
             current.set(String::new());
+            pass_pin.set(String::new());
             new.set(String::new());
             confirm.set(String::new());
-            ctx.notice.set(Some("Passphrase changed.".into()));
+            use_pin.set(false);
+            start_keep(list, "Passphrase changed.");
         });
     };
     let code_missing = move || code.get().trim().is_empty();
@@ -146,7 +196,7 @@ pub fn Settings() -> impl IntoView {
                                 <td>{k.label.clone()}</td>
                                 <td class="right">
                                     <button class="btn small danger" disabled=move || ctx.busy.get().is_some()
-                                        on:click={let id = k.credential_id.clone(); move |_| remove_key(id.clone())}>"Remove"</button>
+                                        on:click={let k = k.clone(); move |_| { remove_pass.set(String::new()); removing.set(Some(k.clone())) }}>"Remove"</button>
                                 </td>
                             </tr>
                         </For>
@@ -166,10 +216,24 @@ pub fn Settings() -> impl IntoView {
             </div>
             <div class="card">
                 <h2>"Change passphrase"</h2>
-                <Show when=by_key fallback=move || view! {
+                <Show when=move || !use_pin.get()>
                     <input class="input" type="password" placeholder="Current passphrase" prop:value=move || current.get() on:input=move |ev| current.set(event_target_value(&ev)) />
-                }>
-                    <p class="muted small">"You unlocked with your security key, so the current passphrase is not needed."</p>
+                </Show>
+                <Show when=move || !keys.with(|k| k.is_empty())>
+                    <label class="check small">
+                        <input type="checkbox" prop:checked=move || use_pin.get() on:change=move |ev| use_pin.set(event_target_checked(&ev)) />
+                        " I forgot it. Check my security key's PIN instead."
+                    </label>
+                </Show>
+                <Show when=move || use_pin.get()>
+                    <Show when=move || !on_windows() fallback=|| view! {
+                        <p class="muted small">"Windows asks for the key's PIN in its own window. The key needs a PIN set."</p>
+                    }>
+                        <input class="input" type="password" placeholder="Security key PIN" prop:value=move || pass_pin.get() on:input=move |ev| pass_pin.set(event_target_value(&ev)) />
+                    </Show>
+                </Show>
+                <Show when=by_key>
+                    <p class="muted small">"You unlocked with your security key. Changing the passphrase still needs the current one or the key's PIN."</p>
                 </Show>
                 <input class="input" type="password" placeholder="New passphrase" prop:value=move || new.get() on:input=move |ev| new.set(event_target_value(&ev)) />
                 <input class="input" type="password" placeholder="Type it again" prop:value=move || confirm.get() on:input=move |ev| confirm.set(event_target_value(&ev)) />
@@ -221,6 +285,50 @@ pub fn Settings() -> impl IntoView {
                     <button class="btn" on:click=move |_| setup.set(None)>"Cancel"</button>
                     <button class="btn primary" on:click=enable disabled=code_missing
                         title=move || if code_missing() { "Enter the code the app shows." } else { "" }>"Turn on"</button>
+                </div>
+            </Modal>
+        })}
+        {move || removing.get().map(|k| view! {
+            <Modal title=format!("Remove {}", k.label)>
+                <p class="small">"Enter your passphrase to remove this key. The database key changes, so this key and any old copy of the vault file stop working. You then touch each other key you want to keep."</p>
+                <input class="input" type="password" placeholder="Your passphrase" prop:value=move || remove_pass.get() on:input=move |ev| remove_pass.set(event_target_value(&ev)) />
+                <div class="modal-actions">
+                    <button class="btn" on:click=move |_| removing.set(None)>"Cancel"</button>
+                    <button class="btn danger" on:click=remove_key disabled=move || remove_pass.get().is_empty() || ctx.busy.get().is_some()
+                        title=move || if remove_pass.get().is_empty() { "Enter your passphrase first." } else { "" }>"Remove"</button>
+                </div>
+            </Modal>
+        })}
+        {move || to_keep.get().map(|list| view! {
+            <Modal title="Keep your security keys".into()>
+                <p class="small">"The database key is about to change. Touch each key you want to keep using. Any key you skip is removed and has to be added again."</p>
+                <table class="table">
+                    {list.into_iter().map(|k| {
+                        let id = k.credential_id.clone();
+                        let is_kept = move || kept.with(|v| v.contains(&id));
+                        let id = k.credential_id.clone();
+                        view! {
+                            <tr>
+                                <td>{k.label.clone()}</td>
+                                <td class="right">
+                                    <Show when=is_kept fallback=move || {
+                                        let id = id.clone();
+                                        view! {
+                                            <button class="btn small" disabled=move || ctx.busy.get().is_some()
+                                                on:click=move |_| keep_key(id.clone())>"Touch to keep"</button>
+                                        }
+                                    }>
+                                        <span class="ok small">"Kept"</span>
+                                    </Show>
+                                </td>
+                            </tr>
+                        }
+                    }).collect_view()}
+                </table>
+                <div class="modal-actions">
+                    <button class="btn" on:click=cancel_keep disabled=move || ctx.busy.get().is_some()>"Cancel"</button>
+                    <button class="btn primary" on:click=move |_| finish() disabled=move || ctx.busy.get().is_some()
+                        title="Keys you did not touch are removed.">"Finish"</button>
                 </div>
             </Modal>
         })}

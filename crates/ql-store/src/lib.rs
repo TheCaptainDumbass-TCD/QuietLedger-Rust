@@ -24,6 +24,8 @@ pub enum StoreError {
     WrongKey,
     #[error("This database was made by a newer QuietLedger (schema {found}, this build knows {known}).")]
     TooNew { found: i64, known: i64 },
+    #[error("{0}")]
+    Invalid(String),
     #[error("No record with id {0}.")]
     NotFound(i64),
     #[error(transparent)]
@@ -205,6 +207,9 @@ impl Store {
     }
 
     pub fn set_spot_price(&self, metal: &str, price: Money) -> Result<()> {
+        MetalSpotPrice { metal: metal.into(), price_per_oz_minor: price.minor(), entered_at: 0 }
+            .check()
+            .map_err(StoreError::Invalid)?;
         self.conn.execute(
             "INSERT INTO metal_spot_prices (metal, price_per_oz_minor, entered_at) VALUES (?1, ?2, ?3)
              ON CONFLICT (metal) DO UPDATE SET price_per_oz_minor = excluded.price_per_oz_minor,
@@ -278,6 +283,7 @@ impl Store {
 
     /// Replaces the whole ledger with a backup, keeping its ids. All or nothing.
     pub fn restore(&mut self, file: &BackupFile) -> Result<()> {
+        file.check().map_err(StoreError::Invalid)?;
         let tx = self.conn.transaction()?;
         for table in [
             "debts", "recurring_expenses", "balance_changes", "savings_accounts", "metal_lots",
@@ -321,6 +327,7 @@ fn insert_all<R: Record>(tx: &Transaction<'_>, records: &[R]) -> Result<()> {
 }
 
 fn insert_into<R: Record>(conn: &Connection, record: &R, keep_id: bool) -> Result<i64> {
+    record.check().map_err(StoreError::Invalid)?;
     let (columns, mut values) = (R::COLUMNS, record.values());
     let skip = if keep_id && record.id() != 0 { 0 } else { 1 };
     let names = columns[skip..].join(", ");
@@ -331,6 +338,7 @@ fn insert_into<R: Record>(conn: &Connection, record: &R, keep_id: bool) -> Resul
 }
 
 fn update_in<R: Record>(conn: &Connection, record: &R) -> Result<()> {
+    record.check().map_err(StoreError::Invalid)?;
     let sets = R::COLUMNS[1..]
         .iter()
         .enumerate()
@@ -379,6 +387,19 @@ mod tests {
     use super::*;
 
     const KEY: [u8; 32] = [7; 32];
+
+    #[test]
+    fn refuses_amounts_that_would_break_the_math() {
+        let mut store = Store::open_in_memory(&KEY).unwrap();
+        let huge = Debt { current_balance_minor: i64::MAX, ..card() };
+        assert!(matches!(store.insert(&huge), Err(StoreError::Invalid(_))));
+        assert!(matches!(store.save_debt(&huge, "test"), Err(StoreError::Invalid(_))));
+        let id = store.insert(&card()).unwrap();
+        assert!(matches!(store.update(&Debt { id, ..huge.clone() }), Err(StoreError::Invalid(_))));
+        let file = BackupFile { debts: vec![huge], ..BackupFile::default() };
+        assert!(matches!(store.restore(&file), Err(StoreError::Invalid(_))));
+        assert_eq!(store.list::<Debt>().unwrap().len(), 1, "a refused restore must leave the ledger alone");
+    }
 
     fn card() -> Debt {
         Debt { name: "Card".into(), current_balance_minor: 1_000_00, scheduled_payment_minor: 50_00, ..Default::default() }

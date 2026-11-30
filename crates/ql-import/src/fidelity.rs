@@ -34,7 +34,13 @@ pub enum FidelityError {
     MissingColumn(&'static str),
     #[error("No positions found in the export.")]
     NoPositions,
+    #[error("That file is larger than any Fidelity positions export should be.")]
+    TooLarge,
 }
+
+/// A real positions export is a few kilobytes.
+pub const MAX_CSV_BYTES: usize = 5 * 1024 * 1024;
+const MAX_CSV_FIELDS: usize = 200_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Position {
@@ -125,7 +131,10 @@ fn quantity(raw: &str) -> Option<i64> {
 }
 
 pub fn parse(text: &str) -> Result<Import, FidelityError> {
-    let rows = crate::csv::parse(text);
+    if text.len() > MAX_CSV_BYTES {
+        return Err(FidelityError::TooLarge);
+    }
+    let rows = crate::csv::parse_limited(text, MAX_CSV_FIELDS).ok_or(FidelityError::TooLarge)?;
     let header = rows
         .iter()
         .position(|row| {
@@ -206,7 +215,8 @@ pub fn downloaded_at(text: &str) -> Option<NaiveDateTime> {
     let (hour, minute) = time.split_once(':')?;
     let mut hour: u32 = hour.parse().ok()?;
     // "10:21p.m" may arrive joined to its meridiem.
-    let (minute, joined) = minute.split_at(minute.len().min(2));
+    let digits = minute.find(|c: char| !c.is_ascii_digit()).unwrap_or(minute.len()).min(2);
+    let (minute, joined) = minute.split_at(digits);
     let minute: u32 = minute.parse().ok()?;
     let meridiem = if joined.is_empty() { meridiem } else { joined };
     if !(1..=12).contains(&hour) || minute > 59 {
@@ -224,6 +234,18 @@ pub fn downloaded_at(text: &str) -> Option<NaiveDateTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_oversized_export_is_refused() {
+        assert_eq!(parse(&"x".repeat(MAX_CSV_BYTES + 1)), Err(FidelityError::TooLarge));
+        assert_eq!(parse(&",".repeat(MAX_CSV_FIELDS + 1)), Err(FidelityError::TooLarge));
+    }
+
+    #[test]
+    fn a_non_ascii_time_is_refused_without_a_panic() {
+        assert_eq!(downloaded_at("Date downloaded Sep-29-2026 10:\u{20ac}"), None);
+        assert_eq!(downloaded_at("Date downloaded Sep-29-2026 10:2\u{20ac}"), None);
+    }
 
     const EXPORT: &str = include_str!("../tests/fixtures/fidelity_positions.csv");
 

@@ -12,6 +12,8 @@ pub trait Record: Sized {
     fn set_id(&mut self, id: i64);
     fn values(&self) -> Vec<Value>;
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self>;
+    /// Refuses values that would break the ledger math later.
+    fn check(&self) -> Result<(), String>;
 }
 
 fn int(v: i64) -> Value {
@@ -39,6 +41,9 @@ macro_rules! columns {
 }
 
 impl Record for Debt {
+    fn check(&self) -> Result<(), String> {
+        Debt::check(self)
+    }
     const TABLE: &'static str = "debts";
     const COLUMNS: &'static [&'static str] = columns![
         "id", "name", "category", "current_balance_minor", "original_balance_minor",
@@ -71,6 +76,9 @@ impl Record for Debt {
 }
 
 impl Record for RecurringExpense {
+    fn check(&self) -> Result<(), String> {
+        RecurringExpense::check(self)
+    }
     const TABLE: &'static str = "recurring_expenses";
     const COLUMNS: &'static [&'static str] = columns![
         "id", "name", "category", "amount_minor", "frequency", "due_day_of_month", "is_active",
@@ -97,6 +105,9 @@ impl Record for RecurringExpense {
 }
 
 impl Record for BalanceChange {
+    fn check(&self) -> Result<(), String> {
+        BalanceChange::check(self)
+    }
     const TABLE: &'static str = "balance_changes";
     const COLUMNS: &'static [&'static str] = columns![
         "id", "subject_type", "subject_id", "field", "previous_minor", "new_minor", "delta_minor",
@@ -122,6 +133,9 @@ impl Record for BalanceChange {
 }
 
 impl Record for SavingsAccount {
+    fn check(&self) -> Result<(), String> {
+        SavingsAccount::check(self)
+    }
     const TABLE: &'static str = "savings_accounts";
     const COLUMNS: &'static [&'static str] = columns![
         "id", "name", "institution", "current_balance_minor", "apy_basis_points", "purpose",
@@ -147,6 +161,9 @@ impl Record for SavingsAccount {
 }
 
 impl Record for MetalLot {
+    fn check(&self) -> Result<(), String> {
+        MetalLot::check(self)
+    }
     const TABLE: &'static str = "metal_lots";
     const COLUMNS: &'static [&'static str] = columns![
         "id", "vendor", "order_number", "purchased_at", "description", "metal", "quantity_milli",
@@ -177,6 +194,9 @@ impl Record for MetalLot {
 }
 
 impl Record for Holding {
+    fn check(&self) -> Result<(), String> {
+        Holding::check(self)
+    }
     const TABLE: &'static str = "holdings";
     const COLUMNS: &'static [&'static str] = columns![
         "id", "account_name", "symbol", "description", "quantity_micros", "last_price_minor",

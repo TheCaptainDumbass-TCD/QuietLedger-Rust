@@ -72,24 +72,7 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
         return Err(FidoError::NotEnrolled);
     }
     let dev = device()?;
-    let mut found = None;
-    for key in keys {
-        let challenge = random::<32>();
-        let probe = GetAssertionArgsBuilder::new(RP_ID, &challenge)
-            .credential_id(key.credential_id)
-            .without_pin_and_uv()
-            .without_up()
-            .build();
-        match dev.get_assertion_with_args(&probe).map_err(map_error) {
-            Ok(_) => {
-                found = Some(key);
-                break;
-            }
-            Err(FidoError::NotEnrolled) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let key = found.ok_or(FidoError::NotEnrolled)?;
+    let key = find(&dev, keys)?;
     let challenge = random::<32>();
     let args = GetAssertionArgsBuilder::new(RP_ID, &challenge)
         .credential_id(key.credential_id)
@@ -107,6 +90,50 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
         })
         .ok_or(FidoError::NoHmacSecret)?;
     Ok(Output { credential_id: key.credential_id.to_vec(), secret })
+}
+
+/// Checks the key's PIN with a touch of one of the enrolled credentials, and
+/// returns that credential. The key must report that it verified the PIN.
+pub fn verify_pin(keys: &[Enrolled<'_>], pin: Option<Zeroizing<String>>) -> Result<Vec<u8>, FidoError> {
+    if keys.is_empty() {
+        return Err(FidoError::NotEnrolled);
+    }
+    let pin = pin.filter(|p| !p.is_empty()).ok_or(FidoError::PinRequired)?;
+    let dev = device()?;
+    let key = find(&dev, keys)?;
+    let challenge = random::<32>();
+    let args = GetAssertionArgsBuilder::new(RP_ID, &challenge).credential_id(key.credential_id).pin(&pin).build();
+    let signed = dev.get_assertion_with_args(&args).map_err(map_error)?;
+    let assertion = signed.into_iter().next().ok_or(FidoError::PinNotChecked)?;
+    if !assertion.flags.user_verified_result {
+        return Err(FidoError::PinNotChecked);
+    }
+    Ok(key.credential_id.to_vec())
+}
+
+/// Finds which enrolled credential the plugged in key holds, with a silent check and no touch.
+fn find<'k, 'a>(dev: &FidoKeyHid, keys: &'k [Enrolled<'a>]) -> Result<&'k Enrolled<'a>, FidoError> {
+    if keys.is_empty() {
+        return Err(FidoError::NotEnrolled);
+    }
+    let mut found = None;
+    for key in keys {
+        let challenge = random::<32>();
+        let probe = GetAssertionArgsBuilder::new(RP_ID, &challenge)
+            .credential_id(key.credential_id)
+            .without_pin_and_uv()
+            .without_up()
+            .build();
+        match dev.get_assertion_with_args(&probe).map_err(map_error) {
+            Ok(_) => {
+                found = Some(key);
+                break;
+            }
+            Err(FidoError::NotEnrolled) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    found.ok_or(FidoError::NotEnrolled)
 }
 
 #[cfg(test)]

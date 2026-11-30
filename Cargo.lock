@@ -3961,7 +3961,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "ql-auth"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3980,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "ql-backup"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aes-gcm",
  "chrono",
@@ -3997,7 +3997,7 @@ dependencies = [
 
 [[package]]
 name = "ql-core"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chrono",
  "serde",
@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "ql-fido"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "anyhow",
  "ctap-hid-fido2",
@@ -4019,7 +4019,7 @@ dependencies = [
 
 [[package]]
 name = "ql-import"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chrono",
  "ql-core",
@@ -4028,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "ql-quotes"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "ql-core",
  "serde_json",
@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "ql-store"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chrono",
  "ql-core",
@@ -4049,7 +4049,7 @@ dependencies = [
 
 [[package]]
 name = "ql-ui"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "js-sys",
  "leptos",
@@ -4094,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "quietledger"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chrono",
  "ql-auth",
@@ -4106,6 +4106,7 @@ dependencies = [
  "ql-store",
  "qrcode",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",

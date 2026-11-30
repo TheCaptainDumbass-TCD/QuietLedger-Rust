@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::frequency::Frequency;
-use crate::money::{div_half_up, Money};
+use crate::money::{div_half_up, saturate, Money, MAX_AMOUNT_MINOR};
 
 pub const SCHEMA_VERSION: i32 = 1;
 
@@ -24,12 +24,19 @@ pub struct BackupFile {
     pub schema: i32,
     pub app_version: String,
     pub exported_at: i64,
+    #[serde(deserialize_with = "bounded::list")]
     pub debts: Vec<Debt>,
+    #[serde(deserialize_with = "bounded::list")]
     pub recurring_expenses: Vec<RecurringExpense>,
+    #[serde(deserialize_with = "bounded::list")]
     pub balance_changes: Vec<BalanceChange>,
+    #[serde(deserialize_with = "bounded::list")]
     pub savings_accounts: Vec<SavingsAccount>,
+    #[serde(deserialize_with = "bounded::list")]
     pub metal_lots: Vec<MetalLot>,
+    #[serde(deserialize_with = "bounded::list")]
     pub metal_spot_prices: Vec<MetalSpotPrice>,
+    #[serde(deserialize_with = "bounded::list")]
     pub holdings: Vec<Holding>,
     pub payoff: Option<Payoff>,
 }
@@ -136,7 +143,7 @@ impl Debt {
     /// Share of the original balance paid off, 0 to 1.
     pub fn fraction_paid(&self) -> Option<f64> {
         let original = self.original_balance_minor.filter(|o| *o > 0)?;
-        let paid = original - self.current_balance_minor;
+        let paid = original.saturating_sub(self.current_balance_minor);
         Some((paid as f64 / original as f64).clamp(0.0, 1.0))
     }
 }
@@ -274,7 +281,7 @@ impl SavingsAccount {
     /// Interest for a year at the recorded rate if the balance sat still.
     pub fn projected_annual_interest(&self) -> Option<Money> {
         let bp = self.apy_basis_points.filter(|b| *b > 0)?;
-        Some(Money::from_minor(self.current_balance_minor * bp as i64 / 10_000))
+        Some(Money::from_minor(saturate(self.current_balance_minor as i128 * bp as i128 / 10_000)))
     }
 }
 
@@ -307,13 +314,13 @@ impl MetalLot {
 
     /// Everything paid, including the lot's share of shipping.
     pub fn total_cost(&self) -> Money {
-        Money::from_minor(self.extended_price_minor + self.shipping_minor)
+        Money::from_minor(self.extended_price_minor) + Money::from_minor(self.shipping_minor)
     }
 }
 
 /// Value of `nano_oz` billionths of a troy ounce at a price per ounce.
 pub fn value_of_nano_oz(nano_oz: i128, price_per_oz: Money) -> Money {
-    Money::from_minor(div_half_up(nano_oz * price_per_oz.minor() as i128, 1_000_000_000) as i64)
+    Money::from_minor(saturate(div_half_up(nano_oz.saturating_mul(price_per_oz.minor() as i128), 1_000_000_000)))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -350,11 +357,11 @@ impl Holding {
             return None;
         }
         let quantity = self.quantity_micros?;
-        let value = crate::money::div_half_up(quantity as i128 * price_minor as i128, 1_000_000) as i64;
+        let value = saturate(div_half_up(quantity as i128 * price_minor as i128, 1_000_000));
         Some(Holding {
             last_price_minor: Some(price_minor),
             current_value_minor: value,
-            gain_loss_minor: self.cost_basis_minor.map(|b| value - b),
+            gain_loss_minor: self.cost_basis_minor.map(|b| value.saturating_sub(b)),
             as_of: at,
             ..self.clone()
         })
@@ -450,5 +457,183 @@ mod tests {
         assert_eq!(r.as_of, 99);
         assert!(Holding { is_cash: true, quantity_micros: Some(1), ..Holding::default() }.repriced(100, 0).is_none());
         assert!(Holding { quantity_micros: None, ..Holding::default() }.repriced(100, 0).is_none());
+    }
+}
+
+/// Most records one list in a backup may hold. Read while parsing, so a small
+/// crafted file cannot expand into millions of records.
+pub const MAX_RECORDS_PER_LIST: usize = 100_000;
+/// Highest interest rate accepted, 1,000% in basis points.
+pub const MAX_RATE_BASIS_POINTS: i32 = 100_000;
+/// Largest scaled quantity or weight accepted.
+pub const MAX_QUANTITY: i64 = 1_000_000_000_000_000;
+
+mod bounded {
+    use std::marker::PhantomData;
+
+    use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
+
+    use super::MAX_RECORDS_PER_LIST;
+
+    pub fn list<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+        struct Bounded<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Bounded<T> {
+            type Value = Vec<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "a list of at most {MAX_RECORDS_PER_LIST} records")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+                while let Some(item) = seq.next_element()? {
+                    if out.len() == MAX_RECORDS_PER_LIST {
+                        return Err(A::Error::custom(format!("a list has more than {MAX_RECORDS_PER_LIST} records")));
+                    }
+                    out.push(item);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_seq(Bounded(PhantomData))
+    }
+}
+
+fn amounts(what: &str, values: &[Option<i64>]) -> Result<(), String> {
+    if values.iter().flatten().any(|v| v.unsigned_abs() > MAX_AMOUNT_MINOR as u64) {
+        return Err(format!("{what} has an amount larger than QuietLedger accepts."));
+    }
+    Ok(())
+}
+
+fn rate(what: &str, value: Option<i32>) -> Result<(), String> {
+    if value.is_some_and(|v| !(0..=MAX_RATE_BASIS_POINTS).contains(&v)) {
+        return Err(format!("{what} has an interest rate outside 0% to 1,000%."));
+    }
+    Ok(())
+}
+
+fn quantities(what: &str, values: &[Option<i64>]) -> Result<(), String> {
+    if values.iter().flatten().any(|v| !(0..=MAX_QUANTITY).contains(v)) {
+        return Err(format!("{what} has a quantity QuietLedger cannot accept."));
+    }
+    Ok(())
+}
+
+impl Debt {
+    /// Refuses amounts and rates no real debt has, which would break the math.
+    pub fn check(&self) -> Result<(), String> {
+        let what = format!("The debt {:?}", self.name);
+        amounts(
+            &what,
+            &[
+                Some(self.current_balance_minor),
+                self.original_balance_minor,
+                Some(self.minimum_payment_minor),
+                Some(self.scheduled_payment_minor),
+            ],
+        )?;
+        rate(&what, self.apr_basis_points)
+    }
+}
+
+impl RecurringExpense {
+    pub fn check(&self) -> Result<(), String> {
+        amounts(&format!("The expense {:?}", self.name), &[Some(self.amount_minor)])
+    }
+}
+
+impl BalanceChange {
+    pub fn check(&self) -> Result<(), String> {
+        amounts("A balance change", &[self.previous_minor, Some(self.new_minor), Some(self.delta_minor)])
+    }
+}
+
+impl SavingsAccount {
+    pub fn check(&self) -> Result<(), String> {
+        let what = format!("The savings account {:?}", self.name);
+        amounts(&what, &[Some(self.current_balance_minor), self.goal_minor])?;
+        rate(&what, self.apy_basis_points)
+    }
+}
+
+impl MetalLot {
+    pub fn check(&self) -> Result<(), String> {
+        let what = "A metals purchase";
+        amounts(
+            what,
+            &[Some(self.unit_price_minor), Some(self.extended_price_minor), Some(self.shipping_minor), self.spot_price_minor],
+        )?;
+        quantities(what, &[Some(self.quantity_milli), Some(self.unit_weight_micro_oz)])
+    }
+}
+
+impl MetalSpotPrice {
+    pub fn check(&self) -> Result<(), String> {
+        amounts("A metal price", &[Some(self.price_per_oz_minor)])
+    }
+}
+
+impl Holding {
+    pub fn check(&self) -> Result<(), String> {
+        let what = format!("The holding {:?}", self.symbol);
+        amounts(
+            &what,
+            &[self.last_price_minor, Some(self.current_value_minor), self.cost_basis_minor, self.gain_loss_minor],
+        )?;
+        quantities(&what, &[self.quantity_micros])
+    }
+}
+
+impl BackupFile {
+    /// Checks every record, so a crafted backup cannot store values that crash the app later.
+    pub fn check(&self) -> Result<(), String> {
+        let lists = [
+            self.debts.len(),
+            self.recurring_expenses.len(),
+            self.balance_changes.len(),
+            self.savings_accounts.len(),
+            self.metal_lots.len(),
+            self.metal_spot_prices.len(),
+            self.holdings.len(),
+        ];
+        if lists.iter().any(|n| *n > MAX_RECORDS_PER_LIST) {
+            return Err(format!("A list has more than {MAX_RECORDS_PER_LIST} records."));
+        }
+        self.debts.iter().try_for_each(Debt::check)?;
+        self.recurring_expenses.iter().try_for_each(RecurringExpense::check)?;
+        self.balance_changes.iter().try_for_each(BalanceChange::check)?;
+        self.savings_accounts.iter().try_for_each(SavingsAccount::check)?;
+        self.metal_lots.iter().try_for_each(MetalLot::check)?;
+        self.metal_spot_prices.iter().try_for_each(MetalSpotPrice::check)?;
+        self.holdings.iter().try_for_each(Holding::check)
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_list_longer_than_the_limit_is_refused_while_parsing() {
+        let items = vec!["{}"; MAX_RECORDS_PER_LIST + 1].join(",");
+        let json = format!("{{\"debts\":[{items}]}}");
+        let err = serde_json::from_str::<BackupFile>(&json).unwrap_err();
+        assert!(err.to_string().contains("more than 100000 records"), "{err}");
+        let items = vec!["{}"; MAX_RECORDS_PER_LIST].join(",");
+        let json = format!("{{\"debts\":[{items}]}}");
+        assert_eq!(serde_json::from_str::<BackupFile>(&json).unwrap().debts.len(), MAX_RECORDS_PER_LIST);
+    }
+
+    #[test]
+    fn extreme_amounts_and_rates_are_refused() {
+        let huge = Debt { current_balance_minor: i64::MAX, ..Debt::default() };
+        assert!(huge.check().unwrap_err().contains("larger than QuietLedger accepts"));
+        let rate = Debt { apr_basis_points: Some(i32::MAX), ..Debt::default() };
+        assert!(rate.check().unwrap_err().contains("interest rate"));
+        let file = BackupFile { debts: vec![huge], ..BackupFile::default() };
+        assert!(file.check().is_err());
+        let holding = Holding { current_value_minor: i64::MIN, ..Holding::default() };
+        assert!(holding.check().is_err());
+        let fine = Debt { current_balance_minor: MAX_AMOUNT_MINOR, apr_basis_points: Some(2_999), ..Debt::default() };
+        assert_eq!(fine.check(), Ok(()));
     }
 }

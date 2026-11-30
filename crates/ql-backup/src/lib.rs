@@ -297,7 +297,9 @@ pub fn open(bytes: &[u8], passphrase: &str, key: Option<&ServerKey>) -> Result<V
 }
 
 pub fn parse(json: &[u8]) -> Result<BackupFile, BackupError> {
-    serde_json::from_slice(json).map_err(|e| BackupError::BadContents(e.to_string()))
+    let file: BackupFile = serde_json::from_slice(json).map_err(|e| BackupError::BadContents(e.to_string()))?;
+    file.check().map_err(BackupError::BadContents)?;
+    Ok(file)
 }
 
 pub fn to_json(file: &BackupFile) -> Vec<u8> {

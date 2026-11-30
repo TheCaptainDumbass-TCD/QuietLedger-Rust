@@ -3,8 +3,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use ql_auth::{totp, KdfParams, Vault};
+use ql_auth::{totp, KdfParams, Unlocked, Vault, VaultError};
 use ql_core::ledger::Totals;
 use ql_core::payload::*;
 use ql_core::{payoff, Money};
@@ -17,6 +18,15 @@ pub type CmdResult<T> = Result<T, String>;
 
 const DB_FILE: &str = "quietledger.db";
 const VAULT_FILE: &str = "vault.json";
+/// A rotated vault waits here until the database has been re-encrypted.
+const VAULT_NEXT_FILE: &str = "vault.json.next";
+/// The seal of the current vault, kept in the encrypted database, so an
+/// edited vault.json or an older copy of it is refused.
+const VAULT_SEAL: &str = "vault_seal";
+const VAULT_SEAL_PENDING: &str = "vault_seal_pending";
+const FREE_CODE_TRIES: u32 = 3;
+const MAX_CODE_TRIES: u32 = 10;
+const TOO_MANY_CODES: &str = "Too many wrong codes, so the ledger is locked again. Unlock it and try again.";
 const REPLACE_WORD: &str = "REPLACE";
 const ONLINE_PRICES: &str = "online_prices";
 const PRICES_OFF: &str = "Online prices are turned off. Turn them on in Settings.";
@@ -24,7 +34,7 @@ const PRICES_OFF: &str = "Online prices are turned off. Turn them on in Settings
 pub enum Session {
     Locked,
     /// Passphrase accepted, waiting for the authenticator code.
-    AwaitingCode { vault: Vault, unlocked: ql_auth::vault::Unlocked },
+    AwaitingCode { vault: Vault, store: Box<Store>, unlocked: ql_auth::vault::Unlocked },
     Open { vault: Vault, store: Box<Store>, unlocked: ql_auth::vault::Unlocked },
 }
 
@@ -37,6 +47,73 @@ pub struct AppState {
     pub dir: PathBuf,
     pub session: Mutex<Session>,
     pub pending: Mutex<Option<Pending>>,
+    /// Files chosen in this app's own open dialogs. Only these may be read.
+    pub picked: Mutex<Picked>,
+    pub attempts: Mutex<Attempts>,
+    pub rotation: Mutex<Option<Rotation>>,
+}
+
+/// Wrong authenticator or recovery codes. After a few, each try waits longer,
+/// and too many lock the ledger again. Kept until a right code is typed.
+#[derive(Default)]
+pub struct Attempts {
+    failures: u32,
+    wait_until: Option<Instant>,
+}
+
+impl Attempts {
+    fn check(&self, now: Instant) -> CmdResult<()> {
+        match self.wait_until {
+            Some(until) if now < until => {
+                Err(format!("Too many wrong codes. Wait {} seconds and try again.", (until - now).as_secs() + 1))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// True once there have been too many wrong codes.
+    fn failed(&mut self, now: Instant) -> bool {
+        self.failures += 1;
+        if self.failures >= FREE_CODE_TRIES {
+            self.wait_until = Some(now + Duration::from_secs(1 << (self.failures - FREE_CODE_TRIES).min(5)));
+        }
+        self.failures >= MAX_CODE_TRIES
+    }
+}
+
+/// A passphrase change or key removal that is waiting for the user to touch
+/// each security key that should keep working.
+pub struct Rotation {
+    passphrase: zeroize::Zeroizing<String>,
+    removing: Option<String>,
+    kept: Vec<(String, Vec<u8>, zeroize::Zeroizing<[u8; 32]>)>,
+}
+
+#[derive(Default)]
+pub struct Picked {
+    backup: Option<PathBuf>,
+    server_key: Option<PathBuf>,
+}
+
+const MAX_SERVER_KEY_BYTES: u64 = 64 * 1024;
+
+/// Reads at most `limit` bytes, so an oversized file is refused without loading it.
+fn read_limited(path: &Path, limit: u64) -> CmdResult<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    std::fs::File::open(path).map_err(err)?.take(limit + 1).read_to_end(&mut out).map_err(err)?;
+    if out.len() as u64 > limit {
+        return Err("That file is larger than QuietLedger expects for it.".into());
+    }
+    Ok(out)
+}
+
+/// The path only if it is the one chosen in the app's dialog.
+fn chosen(picked: &Option<PathBuf>, requested: &str) -> CmdResult<PathBuf> {
+    match picked {
+        Some(p) if p.as_path() == Path::new(requested) => Ok(p.clone()),
+        _ => Err("Choose the file again with the Choose button.".into()),
+    }
 }
 
 impl AppState {
@@ -46,6 +123,84 @@ impl AppState {
 
     fn db_path(&self) -> PathBuf {
         self.dir.join(DB_FILE)
+    }
+
+    fn vault_next_path(&self) -> PathBuf {
+        self.dir.join(VAULT_NEXT_FILE)
+    }
+}
+
+/// Saves the vault and records its seal in the database, so only this copy opens.
+fn save_vault(path: &Path, vault: &Vault, store: &Store) -> CmdResult<()> {
+    let tag = vault.seal_tag().ok_or("The vault is not sealed.")?;
+    store.set_setting(VAULT_SEAL_PENDING, tag).map_err(err)?;
+    vault.save(path).map_err(err)?;
+    store.set_setting(VAULT_SEAL, tag).map_err(err)?;
+    store.set_setting(VAULT_SEAL_PENDING, "").map_err(err)
+}
+
+/// Refuses a vault.json that was edited, or swapped for an older copy, outside
+/// the app. A vault from before seals is sealed the first time it opens.
+fn check_vault(path: &Path, vault: &mut Vault, unlocked: &Unlocked, store: &Store) -> CmdResult<()> {
+    let current = store.setting(VAULT_SEAL).map_err(err)?.filter(|t| !t.is_empty());
+    let pending = store.setting(VAULT_SEAL_PENDING).map_err(err)?.filter(|t| !t.is_empty());
+    if !vault.check_seal(unlocked).map_err(err)? {
+        if current.is_some() || pending.is_some() {
+            return Err(err(VaultError::Tampered));
+        }
+        vault.reseal(unlocked);
+        return save_vault(path, vault, store);
+    }
+    let tag = vault.seal_tag().map(str::to_string);
+    if tag == current {
+        Ok(())
+    } else if tag == pending {
+        store.set_setting(VAULT_SEAL, tag.as_deref().unwrap_or_default()).map_err(err)?;
+        store.set_setting(VAULT_SEAL_PENDING, "").map_err(err)
+    } else {
+        Err(err(VaultError::Tampered))
+    }
+}
+
+/// Opens the database. If a passphrase change or key removal stopped after
+/// re-encrypting it, the new vault waiting in vault.json.next is finished here.
+fn open_store(
+    state: &AppState,
+    vault: Vault,
+    unlocked: Unlocked,
+    retry: impl Fn(&Vault) -> Result<Unlocked, VaultError>,
+) -> CmdResult<(Vault, Unlocked, Store)> {
+    let next = state.vault_next_path();
+    match Store::open(&state.db_path(), unlocked.database_key()) {
+        Ok(store) => {
+            if next.exists() {
+                std::fs::remove_file(&next).map_err(err)?;
+            }
+            Ok((vault, unlocked, store))
+        }
+        Err(ql_store::StoreError::WrongKey) if next.exists() => {
+            let vault = Vault::load(&next).map_err(err)?;
+            let unlocked = retry(&vault).map_err(err)?;
+            let store = Store::open(&state.db_path(), unlocked.database_key()).map_err(err)?;
+            std::fs::rename(&next, state.vault_path()).map_err(err)?;
+            Ok((vault, unlocked, store))
+        }
+        Err(e) => Err(err(e)),
+    }
+}
+
+/// Checks an authenticator or recovery code under the attempt limit.
+fn check_code(state: &AppState, vault: &mut Vault, unlocked: &Unlocked, code: &str) -> CmdResult<()> {
+    let mut attempts = state.attempts.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    attempts.check(now)?;
+    match vault.check_second_factor(unlocked, code, now_seconds()) {
+        Ok(()) => {
+            *attempts = Attempts::default();
+            Ok(())
+        }
+        Err(VaultError::WrongCode) if attempts.failed(now) => Err(TOO_MANY_CODES.into()),
+        Err(e) => Err(err(e)),
     }
 }
 
@@ -79,9 +234,9 @@ fn with_vault<T>(
 ) -> CmdResult<T> {
     let path = state.vault_path();
     match &mut *session(state) {
-        Session::Open { vault, unlocked, .. } => {
+        Session::Open { vault, unlocked, store } => {
             let out = f(vault, unlocked)?;
-            vault.save(&path).map_err(err)?;
+            save_vault(&path, vault, store)?;
             Ok(out)
         }
         _ => Err("The ledger is locked.".into()),
@@ -121,7 +276,7 @@ pub struct AuthStatus {
     /// "locked", "code" or "open"
     state: &'static str,
     has_security_key: bool,
-    /// A security key opened this session, so a new passphrase needs no old one.
+    /// A security key opened this session.
     unlocked_by_key: bool,
     has_totp: bool,
     recovery_codes_left: usize,
@@ -164,7 +319,7 @@ pub async fn create_ledger(state: State<'_, AppState>, passphrase: String, confi
     }
     let (vault, unlocked) = Vault::create(&passphrase, KdfParams::default()).map_err(err)?;
     let store = Store::open(&state.db_path(), unlocked.database_key()).map_err(err)?;
-    vault.save(&state.vault_path()).map_err(err)?;
+    save_vault(&state.vault_path(), &vault, &store)?;
     *session(&state) = Session::Open { vault, store: Box::new(store), unlocked };
     Ok(())
 }
@@ -186,17 +341,25 @@ pub async fn unlock(
     }
     #[cfg(not(feature = "dev-unlock"))]
     let _ = (app, remember);
-    opened(state, vault, unlocked)
+    opened(state, vault, unlocked, |v| v.unlock(&passphrase))
 }
 
-/// After the passphrase or a key: ask for the authenticator code if it is on.
-fn opened(state: State<'_, AppState>, vault: Vault, unlocked: ql_auth::Unlocked) -> CmdResult<AuthStatus> {
-    if vault.has_totp() {
-        *session(&state) = Session::AwaitingCode { vault, unlocked };
+/// After the passphrase or a key: checks the vault's seal, then asks for the
+/// authenticator code if it is on.
+fn opened(
+    state: State<'_, AppState>,
+    vault: Vault,
+    unlocked: Unlocked,
+    retry: impl Fn(&Vault) -> Result<Unlocked, VaultError>,
+) -> CmdResult<AuthStatus> {
+    let (mut vault, unlocked, store) = open_store(&state, vault, unlocked, retry)?;
+    check_vault(&state.vault_path(), &mut vault, &unlocked, &store)?;
+    let store = Box::new(store);
+    *session(&state) = if vault.has_totp() {
+        Session::AwaitingCode { vault, store, unlocked }
     } else {
-        let store = Store::open(&state.db_path(), unlocked.database_key()).map_err(err)?;
-        *session(&state) = Session::Open { vault, store: Box::new(store), unlocked };
-    }
+        Session::Open { vault, store, unlocked }
+    };
     Ok(auth_status(state))
 }
 
@@ -220,7 +383,7 @@ pub async fn unlock_with_key(state: State<'_, AppState>) -> CmdResult<AuthStatus
         return Ok(auth_status(state));
     }
     let unlocked = vault.unlock_with_key(&out.credential_id, &out.secret).map_err(err)?;
-    opened(state, vault, unlocked)
+    opened(state, vault, unlocked, |v| v.unlock_with_key(&out.credential_id, &out.secret))
 }
 
 #[derive(Serialize)]
@@ -277,12 +440,98 @@ pub async fn add_security_key(
     })
 }
 
+/// Starts removing a key. Needs the passphrase, because the database key
+/// changes and the passphrase copy is made again. Returns the other keys,
+/// which are touched next so they keep working.
 #[tauri::command]
-pub fn remove_security_key(state: State<'_, AppState>, credential_id: String) -> CmdResult<Vec<KeyInfo>> {
-    with_vault(&state, |vault, _| {
-        vault.remove_security_key(&credential_id).map_err(err)?;
-        Ok(key_list(vault))
-    })
+pub async fn remove_security_key(state: State<'_, AppState>, credential_id: String, passphrase: String) -> CmdResult<Vec<KeyInfo>> {
+    let others = with_vault_read(&state, |vault, unlocked| {
+        vault.confirm_passphrase(unlocked, &passphrase).map_err(err)?;
+        let keys = key_list(vault);
+        if !keys.iter().any(|k| k.credential_id == credential_id) {
+            return Err(err(VaultError::UnknownSecurityKey));
+        }
+        Ok(keys.into_iter().filter(|k| k.credential_id != credential_id).collect())
+    })?;
+    *rotation(&state) =
+        Some(Rotation { passphrase: zeroize::Zeroizing::new(passphrase), removing: Some(credential_id), kept: Vec::new() });
+    Ok(others)
+}
+
+/// Touch one key so it keeps working after the database key changes.
+#[tauri::command]
+pub async fn keep_security_key(state: State<'_, AppState>, credential_id: String) -> CmdResult<()> {
+    let removing = rotation(&state).as_ref().ok_or(NO_ROTATION)?.removing.clone();
+    if removing.as_deref() == Some(credential_id.as_str()) {
+        return Err("That key is the one being removed.".into());
+    }
+    let (id, salt) = with_vault_read(&state, |vault, _| {
+        let key = vault.security_keys().into_iter().find(|k| k.credential_id == credential_id).cloned();
+        let key = key.ok_or_else(|| err(VaultError::UnknownSecurityKey))?;
+        Ok((key.credential_id_bytes(), key.hmac_salt_bytes()))
+    })?;
+    let wanted = id.clone();
+    let out = with_key(move || ql_fido::output(&[ql_fido::Enrolled { credential_id: &wanted, salt }])).await?;
+    with_vault_read(&state, |vault, unlocked| {
+        if out.credential_id != id || vault.unlock_with_key(&id, &out.secret).map_err(err)?.database_key() != unlocked.database_key() {
+            return Err(err(VaultError::UnknownSecurityKey));
+        }
+        Ok(())
+    })?;
+    let mut r = rotation(&state);
+    let r = r.as_mut().ok_or(NO_ROTATION)?;
+    r.kept.retain(|(c, _, _)| *c != credential_id);
+    r.kept.push((credential_id, id, out.secret));
+    Ok(())
+}
+
+/// Changes the database key, re-encrypts the database and keeps only the
+/// passphrase and the keys that were touched. An old copy of vault.json, an
+/// old passphrase or a removed key can no longer open the database.
+#[tauri::command]
+pub async fn finish_rotation(state: State<'_, AppState>) -> CmdResult<Vec<KeyInfo>> {
+    let r = rotation(&state).take().ok_or(NO_ROTATION)?;
+    let mut s = session(&state);
+    let Session::Open { vault, store, unlocked } = &mut *s else {
+        return Err("The ledger is locked.".into());
+    };
+    let keep: Vec<(&[u8], &[u8; 32])> = r
+        .kept
+        .iter()
+        .filter(|(c, _, _)| r.removing.as_deref() != Some(c.as_str()))
+        .map(|(_, id, out)| (id.as_slice(), &**out))
+        .collect();
+    let (new_vault, new_unlocked) = vault.rotate(unlocked, &r.passphrase, &keep).map_err(err)?;
+    let tag = new_vault.seal_tag().ok_or("The vault is not sealed.")?.to_string();
+    let next = state.vault_next_path();
+    new_vault.save(&next).map_err(err)?;
+    store.set_setting(VAULT_SEAL_PENDING, &tag).map_err(err)?;
+    store.change_key(new_unlocked.database_key()).map_err(err)?;
+    std::fs::rename(&next, state.vault_path()).map_err(err)?;
+    store.set_setting(VAULT_SEAL, &tag).map_err(err)?;
+    store.set_setting(VAULT_SEAL_PENDING, "").map_err(err)?;
+    *vault = new_vault;
+    *unlocked = new_unlocked;
+    Ok(key_list(vault))
+}
+
+#[tauri::command]
+pub fn cancel_rotation(state: State<'_, AppState>) {
+    *rotation(&state) = None;
+}
+
+const NO_ROTATION: &str = "Start the change again.";
+
+fn rotation<'a>(state: &'a State<'_, AppState>) -> MutexGuard<'a, Option<Rotation>> {
+    state.rotation.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Like `with_vault`, for checks that change nothing.
+fn with_vault_read<T>(state: &State<'_, AppState>, f: impl FnOnce(&Vault, &Unlocked) -> CmdResult<T>) -> CmdResult<T> {
+    match &*session(state) {
+        Session::Open { vault, unlocked, .. } => f(vault, unlocked),
+        _ => Err("The ledger is locked.".into()),
+    }
 }
 
 /// Test builds only: unlocks once per launch with the passphrase in the dev passphrase
@@ -422,17 +671,18 @@ mod dev {
 pub fn verify_code(state: State<'_, AppState>, code: String) -> CmdResult<AuthStatus> {
     {
         let mut s = session(&state);
-        let Session::AwaitingCode { vault, unlocked } = &mut *s else {
+        let Session::AwaitingCode { vault, store, unlocked } = &mut *s else {
             return Err("No code is needed right now.".into());
         };
-        let before = vault.recovery_codes_left();
-        vault.check_second_factor(unlocked, &code, now_seconds()).map_err(err)?;
-        if vault.recovery_codes_left() != before {
-            vault.save(&state.vault_path()).map_err(err)?;
+        if let Err(e) = check_code(&state, vault, unlocked, &code) {
+            if e == TOO_MANY_CODES {
+                *s = Session::Locked;
+            }
+            return Err(e);
         }
-        let store = Store::open(&state.db_path(), unlocked.database_key()).map_err(err)?;
-        if let Session::AwaitingCode { vault, unlocked } = std::mem::replace(&mut *s, Session::Locked) {
-            *s = Session::Open { vault, store: Box::new(store), unlocked };
+        save_vault(&state.vault_path(), vault, store)?;
+        if let Session::AwaitingCode { vault, store, unlocked } = std::mem::replace(&mut *s, Session::Locked) {
+            *s = Session::Open { vault, store, unlocked };
         }
     }
     Ok(auth_status(state))
@@ -442,6 +692,7 @@ pub fn verify_code(state: State<'_, AppState>, code: String) -> CmdResult<AuthSt
 pub fn lock(state: State<'_, AppState>) {
     *session(&state) = Session::Locked;
     *state.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *rotation(&state) = None;
 }
 
 #[derive(Serialize)]
@@ -651,7 +902,7 @@ pub struct PickedBackup {
 
 /// Chooses a backup and reads its header to tell a sealed backup from a passphrase one.
 #[tauri::command]
-pub async fn pick_backup(app: AppHandle) -> CmdResult<Option<PickedBackup>> {
+pub async fn pick_backup(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<PickedBackup>> {
     use std::io::Read as _;
     let Some(path) = pick(&app, "Open a QuietLedger backup", "QuietLedger backup", &[ql_backup::FILE_EXTENSION])? else {
         return Ok(None);
@@ -659,13 +910,16 @@ pub async fn pick_backup(app: AppHandle) -> CmdResult<Option<PickedBackup>> {
     let mut head = Vec::new();
     std::fs::File::open(&path).map_err(err)?.take(5).read_to_end(&mut head).map_err(err)?;
     let sealed = ql_backup::kind(&head).map_err(err)? == ql_backup::Kind::Sealed;
+    state.picked.lock().unwrap_or_else(|e| e.into_inner()).backup = Some(path.clone());
     Ok(Some(PickedBackup { path: path.display().to_string(), sealed }))
 }
 
 /// Chooses the private key a sealed backup was made for. The app keeps only the path, and only on this screen.
 #[tauri::command]
-pub async fn pick_server_key(app: AppHandle) -> CmdResult<Option<String>> {
-    Ok(pick(&app, "Choose the server key", "PEM private key", &["pem", "key"])?.map(|p| p.display().to_string()))
+pub async fn pick_server_key(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<String>> {
+    let path = pick(&app, "Choose the server key", "PEM private key", &["pem", "key"])?;
+    state.picked.lock().unwrap_or_else(|e| e.into_inner()).server_key = path.clone();
+    Ok(path.map(|p| p.display().to_string()))
 }
 
 #[derive(Serialize)]
@@ -692,11 +946,17 @@ pub async fn open_backup(
     passphrase: String,
     key_path: Option<String>,
 ) -> CmdResult<BackupPreview> {
-    let bytes = std::fs::read(Path::new(&path)).map_err(err)?;
-    let key = match key_path {
+    with_store(&state, |_| Ok(()))?;
+    let (backup_path, key_file) = {
+        let picked = state.picked.lock().unwrap_or_else(|e| e.into_inner());
+        (chosen(&picked.backup, &path)?, key_path.map(|k| chosen(&picked.server_key, &k)).transpose()?)
+    };
+    let bytes = read_limited(&backup_path, ql_backup::MAX_CIPHERTEXT_BYTES as u64 + 4096)?;
+    let key = match key_file {
         Some(k) => {
-            let pem = zeroize::Zeroizing::new(std::fs::read_to_string(Path::new(&k)).map_err(err)?);
-            Some(ql_backup::ServerKey::from_pem(&pem).map_err(err)?)
+            let pem = zeroize::Zeroizing::new(read_limited(&k, MAX_SERVER_KEY_BYTES)?);
+            let pem = std::str::from_utf8(&pem).map_err(|_| "That key file is not a PEM file.".to_string())?;
+            Some(ql_backup::ServerKey::from_pem(pem).map_err(err)?)
         }
         None => None,
     };
@@ -784,7 +1044,8 @@ pub async fn pick_fidelity(app: AppHandle, state: State<'_, AppState>) -> CmdRes
     let Some(path) = pick(&app, "Import Fidelity positions", "CSV", &["csv"])? else {
         return Ok(None);
     };
-    let text = std::fs::read_to_string(&path).map_err(err)?;
+    let bytes = read_limited(&path, ql_import::fidelity::MAX_CSV_BYTES as u64)?;
+    let text = String::from_utf8(bytes).map_err(|_| "That file is not a text CSV file.".to_string())?;
     let parsed = ql_import::fidelity::parse(&text).map_err(err)?;
     let as_of = parsed
         .downloaded_at
@@ -842,29 +1103,75 @@ pub fn totp_enable(state: State<'_, AppState>, secret: String, code: String) -> 
     with_vault(&state, |vault, key| vault.enable_totp(key, &secret, &code, now_seconds()).map_err(err))
 }
 
+/// Too many wrong codes in an open ledger lock it, the same as on the unlock screen.
+fn lock_if_too_many<T>(state: &State<'_, AppState>, out: CmdResult<T>) -> CmdResult<T> {
+    if out.as_ref().is_err_and(|e| e == TOO_MANY_CODES) {
+        *session(state) = Session::Locked;
+    }
+    out
+}
+
 #[tauri::command]
 pub fn totp_disable(state: State<'_, AppState>, code: String) -> CmdResult<()> {
-    with_vault(&state, |vault, key| {
-        vault.check_second_factor(key, &code, now_seconds()).map_err(err)?;
-        vault.disable_totp();
+    let out = with_vault(&state, |vault, key| {
+        check_code(&state, vault, key, &code)?;
+        vault.disable_totp(key);
         Ok(())
-    })
+    });
+    lock_if_too_many(&state, out)
 }
 
 #[tauri::command]
 pub fn recovery_regenerate(state: State<'_, AppState>, code: String) -> CmdResult<Vec<String>> {
-    with_vault(&state, |vault, key| {
-        vault.check_second_factor(key, &code, now_seconds()).map_err(err)?;
-        Ok(vault.regenerate_recovery_codes())
-    })
+    let out = with_vault(&state, |vault, key| {
+        check_code(&state, vault, key, &code)?;
+        Ok(vault.regenerate_recovery_codes(key))
+    });
+    lock_if_too_many(&state, out)
 }
 
+/// Starts a passphrase change. Needs the current passphrase, or, when it is
+/// forgotten, a check of an added security key's PIN. Returns the security
+/// keys, which are touched next so they keep working.
 #[tauri::command]
-pub async fn change_passphrase(state: State<'_, AppState>, current: String, new: String, confirm: String) -> CmdResult<()> {
+pub async fn change_passphrase(
+    state: State<'_, AppState>,
+    current: String,
+    use_key_pin: Option<bool>,
+    pin: Option<String>,
+    new: String,
+    confirm: String,
+) -> CmdResult<Vec<KeyInfo>> {
     if new != confirm {
         return Err("The two new passphrases do not match.".into());
     }
-    with_vault(&state, |vault, unlocked| vault.change_passphrase(unlocked, &current, &new).map_err(err))
+    if new.chars().count() < ql_auth::vault::MIN_PASSPHRASE_LENGTH {
+        return Err(err(VaultError::PassphraseTooShort));
+    }
+    let keys = if use_key_pin == Some(true) {
+        let enrolled: Vec<(Vec<u8>, [u8; 32])> = with_vault_read(&state, |vault, _| {
+            Ok(vault.security_keys().iter().map(|k| (k.credential_id_bytes(), k.hmac_salt_bytes())).collect())
+        })?;
+        let pin = pin.filter(|p| !p.is_empty()).map(zeroize::Zeroizing::new);
+        let id = with_key(move || {
+            let list: Vec<_> = enrolled.iter().map(|(id, salt)| ql_fido::Enrolled { credential_id: id, salt: *salt }).collect();
+            ql_fido::verify_pin(&list, pin)
+        })
+        .await?;
+        with_vault_read(&state, |vault, _| {
+            if !vault.is_enrolled(&id) {
+                return Err(err(VaultError::UnknownSecurityKey));
+            }
+            Ok(key_list(vault))
+        })?
+    } else {
+        with_vault_read(&state, |vault, unlocked| {
+            vault.confirm_passphrase(unlocked, &current).map_err(err)?;
+            Ok(key_list(vault))
+        })?
+    };
+    *rotation(&state) = Some(Rotation { passphrase: zeroize::Zeroizing::new(new), removing: None, kept: Vec::new() });
+    Ok(keys)
 }
 
 fn online_prices(store: &Store) -> CmdResult<Option<bool>> {
@@ -1008,6 +1315,96 @@ pub async fn save_recovery_codes(app: AppHandle, codes: Vec<String>) -> CmdResul
         return Err("The file did not read back the same. Copy the codes another way.".into());
     }
     Ok(Some(path.display().to_string()))
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn wrong_codes_wait_longer_then_lock() {
+        let mut a = Attempts::default();
+        let now = Instant::now();
+        assert!(!a.failed(now) && !a.failed(now));
+        assert!(a.check(now).is_ok(), "the first two wrong codes cost nothing");
+        assert!(!a.failed(now));
+        assert!(a.check(now).is_err());
+        assert!(a.check(now + Duration::from_secs(2)).is_ok());
+        for _ in FREE_CODE_TRIES + 1..MAX_CODE_TRIES {
+            assert!(!a.failed(now));
+        }
+        assert!(a.failed(now), "the tenth wrong code locks the ledger");
+        assert!(a.check(now + Duration::from_secs(31)).is_err());
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf, Vault, Unlocked, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(VAULT_FILE);
+        let (vault, unlocked) = Vault::create("correct horse battery", KdfParams::TEST).unwrap();
+        let store = Store::open_in_memory(unlocked.database_key()).unwrap();
+        save_vault(&path, &vault, &store).unwrap();
+        (dir, path, vault, unlocked, store)
+    }
+
+    fn without_seal(vault: &Vault) -> Vault {
+        let mut json: serde_json::Value = serde_json::to_value(vault).unwrap();
+        json.as_object_mut().unwrap().remove("seal");
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn the_vault_must_match_the_seal_in_the_database() {
+        let (_dir, path, vault, u, store) = setup();
+        let mut same = vault.clone();
+        assert!(check_vault(&path, &mut same, &u, &store).is_ok());
+
+        let mut stripped = without_seal(&vault);
+        assert_eq!(check_vault(&path, &mut stripped, &u, &store), Err(err(VaultError::Tampered)));
+
+        let old = vault.clone();
+        let mut newer = vault.clone();
+        let secret = totp::generate_secret();
+        newer.enable_totp(&u, &secret, &totp::code(&secret, now_seconds()), now_seconds()).unwrap();
+        save_vault(&path, &newer, &store).unwrap();
+        let mut replayed = old;
+        assert_eq!(check_vault(&path, &mut replayed, &u, &store), Err(err(VaultError::Tampered)), "an older copy is refused");
+    }
+
+    #[test]
+    fn a_vault_from_before_seals_is_sealed_on_first_open() {
+        let (_dir, path, vault, u, _) = setup();
+        let store = Store::open_in_memory(u.database_key()).unwrap();
+        let mut legacy = without_seal(&vault);
+        check_vault(&path, &mut legacy, &u, &store).unwrap();
+        assert!(legacy.check_seal(&u).unwrap());
+        assert_eq!(store.setting(VAULT_SEAL).unwrap().as_deref(), legacy.seal_tag());
+        let mut stripped = without_seal(&legacy);
+        assert!(check_vault(&path, &mut stripped, &u, &store).is_err(), "once sealed, an unsealed copy is refused");
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_chosen_file_may_be_read() {
+        let picked = Some(PathBuf::from("/home/me/ledger.qlbk"));
+        assert_eq!(chosen(&picked, "/home/me/ledger.qlbk").unwrap(), PathBuf::from("/home/me/ledger.qlbk"));
+        assert!(chosen(&picked, "/etc/shadow").is_err());
+        assert!(chosen(&None, "/home/me/ledger.qlbk").is_err());
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused_without_reading_it_all() {
+        let dir = std::env::temp_dir().join(format!("ql-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big");
+        std::fs::write(&path, vec![0u8; 101]).unwrap();
+        assert!(read_limited(&path, 100).is_err());
+        assert_eq!(read_limited(&path, 101).unwrap().len(), 101);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

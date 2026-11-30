@@ -3,6 +3,14 @@ use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use serde::{Deserialize, Serialize};
 
+/// The largest amount QuietLedger accepts, one trillion dollars in cents.
+pub const MAX_AMOUNT_MINOR: i64 = 100_000_000_000_000;
+
+/// Narrows a wide intermediate result, holding at the i64 limits instead of wrapping.
+pub fn saturate(value: i128) -> i64 {
+    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
+}
+
 /// An exact amount in cents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -89,6 +97,9 @@ impl Money {
             cents += 1;
         }
         let minor = whole.checked_mul(100)?.checked_add(cents)?;
+        if minor > MAX_AMOUNT_MINOR {
+            return None;
+        }
         Some(Money(if negative { -minor } else { minor }))
     }
 
@@ -106,7 +117,7 @@ pub fn div_half_up(numerator: i128, denominator: i128) -> i128 {
     let negative = (numerator < 0) != (denominator < 0);
     let n = numerator.unsigned_abs();
     let d = denominator.unsigned_abs();
-    let q = (n + d / 2) / d;
+    let q = n.saturating_add(d / 2) / d;
     let q = q as i128;
     if negative {
         -q
@@ -135,7 +146,7 @@ impl fmt::Display for Money {
 impl Add for Money {
     type Output = Money;
     fn add(self, rhs: Money) -> Money {
-        Money(self.0.checked_add(rhs.0).expect("money overflow"))
+        Money(self.0.saturating_add(rhs.0))
     }
 }
 
@@ -148,7 +159,7 @@ impl AddAssign for Money {
 impl Sub for Money {
     type Output = Money;
     fn sub(self, rhs: Money) -> Money {
-        Money(self.0.checked_sub(rhs.0).expect("money overflow"))
+        Money(self.0.saturating_sub(rhs.0))
     }
 }
 
@@ -161,14 +172,14 @@ impl SubAssign for Money {
 impl Mul<i64> for Money {
     type Output = Money;
     fn mul(self, rhs: i64) -> Money {
-        Money(self.0.checked_mul(rhs).expect("money overflow"))
+        Money(self.0.saturating_mul(rhs))
     }
 }
 
 impl Neg for Money {
     type Output = Money;
     fn neg(self) -> Money {
-        Money(-self.0)
+        Money(self.0.saturating_neg())
     }
 }
 
@@ -215,5 +226,27 @@ mod tests {
         assert_eq!(Money(5).divide(2), Money(3));
         assert_eq!(Money(-5).divide(2), Money(-3));
         assert_eq!(Money(4).divide(3), Money(1));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn arithmetic_holds_at_the_limits_instead_of_panicking() {
+        assert_eq!(Money(i64::MAX) + Money(1), Money(i64::MAX));
+        assert_eq!(Money(i64::MIN) - Money(1), Money(i64::MIN));
+        assert_eq!(Money(i64::MAX) * 3, Money(i64::MAX));
+        assert_eq!(-Money(i64::MIN), Money(i64::MAX));
+        assert_eq!([Money(i64::MAX), Money(i64::MAX)].into_iter().sum::<Money>(), Money(i64::MAX));
+        assert_eq!(saturate(i128::from(i64::MAX) + 1), i64::MAX);
+    }
+
+    #[test]
+    fn refuses_an_amount_above_one_trillion_dollars() {
+        assert_eq!(Money::parse("1000000000000.00"), Some(Money(MAX_AMOUNT_MINOR)));
+        assert_eq!(Money::parse("1000000000000.01"), None);
+        assert_eq!(Money::parse("92233720368547758.07"), None);
     }
 }

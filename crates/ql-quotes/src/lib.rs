@@ -95,12 +95,24 @@ impl Default for Client {
     }
 }
 
+/// A redirect is an error, so a reply can never send the app to another host.
+fn reply_result(status: u16, body: String) -> Result<String, QuoteError> {
+    match status {
+        200..=299 | 404 => Ok(body),
+        300..=399 => Err(QuoteError::Network(format!("HTTP {status}, redirects are not followed"))),
+        429 => Err(QuoteError::Network("too many requests, try again later".into())),
+        s => Err(QuoteError::Network(format!("HTTP {s}"))),
+    }
+}
+
 impl Client {
     pub fn new() -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             .user_agent(USER_AGENT)
             .http_status_as_error(false)
+            .max_redirects(0)
+            .https_only(true)
             .build()
             .into();
         Client { agent }
@@ -115,11 +127,7 @@ impl Client {
             .limit(MAX_REPLY)
             .read_to_string()
             .map_err(|e| QuoteError::Network(e.to_string()))?;
-        match status {
-            200..=299 | 404 => Ok(body),
-            429 => Err(QuoteError::Network("too many requests, try again later".into())),
-            s => Err(QuoteError::Network(format!("HTTP {s}"))),
-        }
+        reply_result(status, body)
     }
 
     /// Spot price per troy ounce in cents, for a stored metal name such as GOLD.
@@ -144,6 +152,23 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirect_is_an_error() {
+        for status in [301, 302, 307, 308] {
+            assert!(matches!(reply_result(status, String::new()), Err(QuoteError::Network(_))));
+        }
+        assert_eq!(reply_result(200, "ok".into()), Ok("ok".into()));
+    }
+
+    #[test]
+    fn plain_http_is_refused_before_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        assert!(matches!(Client::new().get(&url), Err(QuoteError::Network(_))));
+        assert!(listener.accept().is_err(), "the client connected over plain HTTP");
+    }
 
     #[test]
     fn decimals_round_half_up_to_cents() {

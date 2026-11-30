@@ -13,6 +13,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use data_encoding::HEXLOWER;
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -27,6 +28,7 @@ const DB_KEY_AAD: &[u8] = b"quietledger vault v1 database key";
 const TOTP_AAD: &[u8] = b"quietledger vault v1 totp secret";
 const HKDF_INFO: &[u8] = b"quietledger vault v1";
 const KEY_HKDF_INFO: &[u8] = b"quietledger vault v1 security key";
+const SEAL_HKDF_INFO: &[u8] = b"quietledger vault v1 seal";
 
 pub type Key = Zeroizing<[u8; 32]>;
 
@@ -42,6 +44,10 @@ pub enum VaultError {
     WrongCode,
     #[error("The vault file was made by a newer QuietLedger (format {0}).")]
     TooNew(u32),
+    #[error("The vault file was changed outside QuietLedger, so it is refused. Put back the vault.json from a copy of the data folder, or restore from a backup.")]
+    Tampered,
+    #[error("The authenticator app is already on. Turn it off with a code from it first.")]
+    TotpAlreadyOn,
     #[error("The vault file is damaged: {0}")]
     Damaged(String),
     #[error("{0}")]
@@ -118,6 +124,13 @@ pub struct Vault {
     totp: Option<String>,
     #[serde(default)]
     recovery: Vec<StoredCode>,
+    /// The last authenticator time step accepted, so a code works only once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_step: Option<i64>,
+    /// HMAC over everything above, keyed from the database key, so the second
+    /// factor settings cannot be edited or removed outside the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seal: Option<String>,
 }
 
 /// A vault opened with the passphrase or a security key.
@@ -131,8 +144,7 @@ impl Unlocked {
         &self.database_key
     }
 
-    /// True when a security key opened the vault, which allows a new passphrase
-    /// without the old one.
+    /// True when a security key opened the vault.
     pub fn by_security_key(&self) -> bool {
         self.by_security_key
     }
@@ -173,6 +185,13 @@ fn security_key_key(key: &SecurityKey, output: &[u8; 32]) -> Key {
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(KEY_HKDF_INFO, out.as_mut()).expect("32 bytes is a valid length");
     out
+}
+
+fn seal_mac(database_key: &[u8; 32]) -> Hmac<Sha256> {
+    let hk = Hkdf::<Sha256>::new(None, database_key);
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(SEAL_HKDF_INFO, key.as_mut()).expect("32 bytes is a valid length");
+    <Hmac<Sha256> as Mac>::new_from_slice(key.as_ref()).expect("any key length")
 }
 
 fn database_key_from(plain: &[u8]) -> Result<Key, VaultError> {
@@ -219,15 +238,50 @@ impl Vault {
             security_key: None,
             database_key: seal(&passphrase_key(&stretched), database_key.as_ref(), DB_KEY_AAD),
         };
-        let vault = Vault {
+        let mut vault = Vault {
             format: FORMAT,
             kdf,
             salt: HEXLOWER.encode(&salt),
             wraps: vec![wrap],
             totp: None,
             recovery: Vec::new(),
+            last_step: None,
+            seal: None,
         };
-        Ok((vault, Unlocked { database_key, by_security_key: false }))
+        let unlocked = Unlocked { database_key, by_security_key: false };
+        vault.reseal(&unlocked);
+        Ok((vault, unlocked))
+    }
+
+    fn sealed_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(&self.format, &self.kdf, &self.salt, &self.wraps, &self.totp, &self.recovery, &self.last_step))
+            .expect("vault serializes")
+    }
+
+    /// Signs the current settings with the database key. Every change calls this.
+    pub fn reseal(&mut self, unlocked: &Unlocked) {
+        let mut mac = seal_mac(unlocked.database_key());
+        mac.update(&self.sealed_bytes());
+        self.seal = Some(HEXLOWER.encode(&mac.finalize().into_bytes()));
+    }
+
+    /// `Ok(true)` when the seal matches, `Ok(false)` for a vault from before seals,
+    /// which the caller must refuse if the database says it was sealed before.
+    pub fn check_seal(&self, unlocked: &Unlocked) -> Result<bool, VaultError> {
+        let Some(tag) = &self.seal else { return Ok(false) };
+        let tag = HEXLOWER.decode(tag.as_bytes()).map_err(|_| VaultError::Tampered)?;
+        let mut mac = seal_mac(unlocked.database_key());
+        mac.update(&self.sealed_bytes());
+        mac.verify_slice(&tag).map_err(|_| VaultError::Tampered)?;
+        Ok(true)
+    }
+
+    pub fn seal_tag(&self) -> Option<&str> {
+        self.seal.as_deref()
+    }
+
+    pub fn is_enrolled(&self, credential_id: &[u8]) -> bool {
+        self.security_keys().iter().any(|k| k.credential_id_bytes() == credential_id)
     }
 
     fn salt_bytes(&self) -> Result<Vec<u8>, VaultError> {
@@ -279,16 +333,20 @@ impl Vault {
     }
 
     /// Checks the authenticator code, or a recovery code, which is then used up.
-    /// The caller must save the vault after a recovery code is accepted.
+    /// A code is accepted once only. The caller must save the vault afterward.
     pub fn check_second_factor(&mut self, unlocked: &Unlocked, code: &str, unix_seconds: i64) -> Result<(), VaultError> {
+        self.check_seal(unlocked)?;
         let Some(sealed) = &self.totp else { return Ok(()) };
         let secret = open(unlocked.database_key(), sealed, TOTP_AAD)
             .ok_or_else(|| VaultError::Damaged("authenticator secret".into()))?;
-        if totp::verify(&secret, code, unix_seconds) || recovery::consume(&mut self.recovery, code) {
-            Ok(())
-        } else {
-            Err(VaultError::WrongCode)
+        let fresh = totp::verify_step(&secret, code, unix_seconds).filter(|step| self.last_step.is_none_or(|last| *step > last));
+        if let Some(step) = fresh {
+            self.last_step = Some(step);
+        } else if !recovery::consume(&mut self.recovery, code) {
+            return Err(VaultError::WrongCode);
         }
+        self.reseal(unlocked);
+        Ok(())
     }
 
     /// Turns on the authenticator app once the user has typed a code from it.
@@ -300,40 +358,67 @@ impl Vault {
         confirm_code: &str,
         unix_seconds: i64,
     ) -> Result<Vec<String>, VaultError> {
-        if !totp::verify(secret, confirm_code, unix_seconds) {
-            return Err(VaultError::WrongCode);
+        if self.totp.is_some() {
+            return Err(VaultError::TotpAlreadyOn);
         }
+        let step = totp::verify_step(secret, confirm_code, unix_seconds).ok_or(VaultError::WrongCode)?;
         self.totp = Some(seal(unlocked.database_key(), secret, TOTP_AAD));
+        self.last_step = Some(step);
         let (shown, stored) = recovery::generate();
         self.recovery = stored;
+        self.reseal(unlocked);
         Ok(shown)
     }
 
-    pub fn disable_totp(&mut self) {
+    /// The caller checks a current code first.
+    pub fn disable_totp(&mut self, unlocked: &Unlocked) {
         self.totp = None;
         self.recovery.clear();
+        self.last_step = None;
+        self.reseal(unlocked);
     }
 
-    pub fn regenerate_recovery_codes(&mut self) -> Vec<String> {
+    /// The caller checks a current code first.
+    pub fn regenerate_recovery_codes(&mut self, unlocked: &Unlocked) -> Vec<String> {
         let (shown, stored) = recovery::generate();
         self.recovery = stored;
+        self.reseal(unlocked);
         shown
     }
 
-    /// Sets a new passphrase. The old one is needed unless a security key
-    /// opened the vault. Security keys keep working.
-    pub fn change_passphrase(&mut self, unlocked: &Unlocked, current: &str, new_passphrase: &str) -> Result<(), VaultError> {
-        if !unlocked.by_security_key() {
-            self.confirm_passphrase(unlocked, current)?;
-        }
-        check_length(new_passphrase)?;
+    /// Makes a new database key and wraps it under `passphrase` and under each
+    /// key in `keep`, given as credential id and hmac-secret output. Keys not in
+    /// `keep` are dropped. The caller has already checked the user's passphrase
+    /// or key PIN, and must re-encrypt the database with the returned key.
+    pub fn rotate(&self, unlocked: &Unlocked, passphrase: &str, keep: &[(&[u8], &[u8; 32])]) -> Result<(Vault, Unlocked), VaultError> {
+        check_length(passphrase)?;
+        let database_key = Zeroizing::new(random::<32>());
         let salt = random::<16>();
-        let stretched = stretch(new_passphrase, &salt, self.kdf)?;
-        let wrap = Wrap { security_key: None, database_key: seal(&passphrase_key(&stretched), unlocked.database_key(), DB_KEY_AAD) };
-        self.wraps.retain(|w| w.security_key.is_some());
-        self.wraps.insert(0, wrap);
-        self.salt = HEXLOWER.encode(&salt);
-        Ok(())
+        let stretched = stretch(passphrase, &salt, self.kdf)?;
+        let mut wraps = vec![Wrap {
+            security_key: None,
+            database_key: seal(&passphrase_key(&stretched), database_key.as_ref(), DB_KEY_AAD),
+        }];
+        for (id, output) in keep {
+            if self.unlock_with_key(id, output)?.database_key() != unlocked.database_key() {
+                return Err(VaultError::UnknownSecurityKey);
+            }
+            let key = self.security_keys().into_iter().find(|k| k.credential_id_bytes() == *id).cloned();
+            let key = key.ok_or(VaultError::UnknownSecurityKey)?;
+            wraps.push(Wrap { database_key: seal(&security_key_key(&key, output), database_key.as_ref(), DB_KEY_AAD), security_key: Some(key) });
+        }
+        let totp = match &self.totp {
+            Some(sealed) => {
+                let secret = open(unlocked.database_key(), sealed, TOTP_AAD)
+                    .ok_or_else(|| VaultError::Damaged("authenticator secret".into()))?;
+                Some(seal(&database_key, &secret, TOTP_AAD))
+            }
+            None => None,
+        };
+        let mut vault = Vault { salt: HEXLOWER.encode(&salt), wraps, totp, seal: None, ..self.clone() };
+        let rotated = Unlocked { database_key, by_security_key: unlocked.by_security_key };
+        vault.reseal(&rotated);
+        Ok((vault, rotated))
     }
 
     /// Enrolls a security key. Adding a way in always needs the passphrase.
@@ -352,20 +437,11 @@ impl Vault {
         let id = wrap.security_key.as_ref().map(|k| k.credential_id.clone());
         self.wraps.retain(|w| w.security_key.as_ref().map(|k| &k.credential_id) != id.as_ref());
         self.wraps.push(wrap);
+        self.reseal(unlocked);
         Ok(())
     }
 
-    /// Drops one key's copy. The passphrase and other keys keep working.
-    pub fn remove_security_key(&mut self, credential_id: &str) -> Result<(), VaultError> {
-        let before = self.wraps.len();
-        self.wraps.retain(|w| w.security_key.as_ref().is_none_or(|k| k.credential_id != credential_id));
-        if self.wraps.len() == before {
-            return Err(VaultError::UnknownSecurityKey);
-        }
-        Ok(())
-    }
-
-    fn confirm_passphrase(&self, unlocked: &Unlocked, passphrase: &str) -> Result<(), VaultError> {
+    pub fn confirm_passphrase(&self, unlocked: &Unlocked, passphrase: &str) -> Result<(), VaultError> {
         if self.unlock(passphrase)?.database_key() != unlocked.database_key() {
             return Err(VaultError::WrongPassphrase);
         }
@@ -385,7 +461,7 @@ impl Vault {
     /// Writes to a temporary file, then renames, so a crash never leaves half a vault.
     pub fn save(&self, path: &Path) -> Result<(), VaultError> {
         let json = serde_json::to_vec_pretty(self).expect("vault serializes");
-        let tmp = path.with_extension("tmp");
+        let tmp = path.with_extension(format!("{}.tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("vault")));
         {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
@@ -444,61 +520,102 @@ mod tests {
     }
 
     #[test]
-    fn spare_key_and_removal() {
+    fn rotating_keeps_only_the_touched_keys_and_changes_the_database_key() {
         let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
         let a = SecurityKey::new("Main", b"a");
         let b = SecurityKey::new("Spare", b"b");
         vault.add_security_key(&u, PASS, a.clone(), &[1; 32]).unwrap();
         vault.add_security_key(&u, PASS, b.clone(), &[2; 32]).unwrap();
-        assert_eq!(vault.security_keys().len(), 2);
-        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).is_ok());
-        assert!(vault.unlock_with_key(&b.credential_id_bytes(), &[2; 32]).is_ok());
-        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[2; 32]).is_err());
-        vault.remove_security_key(&a.credential_id).unwrap();
-        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).is_err());
-        assert!(vault.unlock_with_key(&b.credential_id_bytes(), &[2; 32]).is_ok());
-        assert!(matches!(vault.remove_security_key(&a.credential_id), Err(VaultError::UnknownSecurityKey)));
-        vault.remove_security_key(&b.credential_id).unwrap();
-        assert!(!vault.has_security_keys());
-        assert!(vault.unlock(PASS).is_ok());
+        let old = vault.clone();
+        let b_id = b.credential_id_bytes();
+        let (new, r) = vault.rotate(&u, PASS, &[(b_id.as_slice(), &[2; 32])]).unwrap();
+        assert_ne!(r.database_key(), u.database_key());
+        assert!(matches!(new.unlock_with_key(&a.credential_id_bytes(), &[1; 32]), Err(VaultError::UnknownSecurityKey)));
+        assert_eq!(new.unlock_with_key(&b_id, &[2; 32]).unwrap().database_key(), r.database_key());
+        assert_eq!(new.unlock(PASS).unwrap().database_key(), r.database_key());
+        assert!(new.check_seal(&r).unwrap());
+        // An old copy of the vault still gives only the old key, which no longer opens the database.
+        assert_eq!(old.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).unwrap().database_key(), u.database_key());
     }
 
     #[test]
-    fn adding_the_same_key_again_replaces_it() {
+    fn rotating_refuses_a_wrong_key_output() {
         let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
         let a = SecurityKey::new("Main", b"a");
         vault.add_security_key(&u, PASS, a.clone(), &[1; 32]).unwrap();
-        let again = SecurityKey::new("Main again", b"a");
-        vault.add_security_key(&u, PASS, again.clone(), &[3; 32]).unwrap();
-        assert_eq!(vault.security_keys().len(), 1);
-        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[3; 32]).is_ok());
-        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).is_err());
+        let id = a.credential_id_bytes();
+        assert!(matches!(vault.rotate(&u, PASS, &[(id.as_slice(), &[9; 32])]), Err(VaultError::UnknownSecurityKey)));
+        assert!(matches!(vault.rotate(&u, "short", &[]), Err(VaultError::PassphraseTooShort)));
     }
 
     #[test]
-    fn change_passphrase_keeps_the_database_key_and_the_keys() {
-        let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
-        let a = SecurityKey::new("Main", b"a");
-        vault.add_security_key(&u, PASS, a.clone(), &[1; 32]).unwrap();
-        assert!(matches!(
-            vault.change_passphrase(&u, "wrong horse battery", "a whole new phrase"),
-            Err(VaultError::WrongPassphrase)
-        ));
-        vault.change_passphrase(&u, PASS, "a whole new phrase").unwrap();
-        assert!(vault.unlock(PASS).is_err());
-        assert_eq!(vault.unlock("a whole new phrase").unwrap().database_key(), u.database_key());
-        assert!(vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).is_ok());
+    fn a_new_passphrase_shuts_out_an_old_copy_of_the_vault() {
+        let (vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
+        let old = vault.clone();
+        let (new, r) = vault.rotate(&u, "a whole new phrase", &[]).unwrap();
+        assert!(new.unlock(PASS).is_err());
+        assert_eq!(new.unlock("a whole new phrase").unwrap().database_key(), r.database_key());
+        assert_ne!(old.unlock(PASS).unwrap().database_key(), r.database_key());
     }
 
     #[test]
-    fn a_key_can_reset_a_forgotten_passphrase() {
+    fn rotating_keeps_the_authenticator() {
         let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
-        let a = SecurityKey::new("Main", b"a");
-        vault.add_security_key(&u, PASS, a.clone(), &[1; 32]).unwrap();
-        let by_key = vault.unlock_with_key(&a.credential_id_bytes(), &[1; 32]).unwrap();
-        vault.change_passphrase(&by_key, "", "a whole new phrase").unwrap();
-        assert_eq!(vault.unlock("a whole new phrase").unwrap().database_key(), u.database_key());
-        assert!(matches!(vault.change_passphrase(&by_key, "", "short"), Err(VaultError::PassphraseTooShort)));
+        let secret = totp::generate_secret();
+        let now = 1_800_000_000;
+        vault.enable_totp(&u, &secret, &totp::code(&secret, now), now).unwrap();
+        let (mut new, r) = vault.rotate(&u, PASS, &[]).unwrap();
+        assert!(new.check_second_factor(&r, &totp::code(&secret, now + 30), now + 30).is_ok());
+    }
+
+    #[test]
+    fn editing_the_second_factor_settings_is_refused() {
+        let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
+        let secret = totp::generate_secret();
+        let now = 1_800_000_000;
+        vault.enable_totp(&u, &secret, &totp::code(&secret, now), now).unwrap();
+        assert!(vault.check_seal(&u).unwrap());
+
+        let mut removed = vault.clone();
+        removed.totp = None;
+        assert!(matches!(removed.check_seal(&u), Err(VaultError::Tampered)));
+        assert!(matches!(removed.check_second_factor(&u, "", now), Err(VaultError::Tampered)));
+
+        let mut forged = vault.clone();
+        forged.recovery.push(forged.recovery[0].clone());
+        assert!(matches!(forged.check_seal(&u), Err(VaultError::Tampered)));
+
+        let mut unsealed = vault.clone();
+        unsealed.seal = None;
+        assert!(!unsealed.check_seal(&u).unwrap(), "a vault from before seals reads as unsealed");
+        let (_, other) = Vault::create(PASS, KdfParams::TEST).unwrap();
+        assert!(matches!(vault.check_seal(&other), Err(VaultError::Tampered)));
+    }
+
+    #[test]
+    fn a_new_authenticator_cannot_replace_the_current_one() {
+        let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
+        let first = totp::generate_secret();
+        let now = 1_800_000_000;
+        let codes = vault.enable_totp(&u, &first, &totp::code(&first, now), now).unwrap();
+        let before = vault.clone();
+        let second = totp::generate_secret();
+        assert!(matches!(vault.enable_totp(&u, &second, &totp::code(&second, now), now), Err(VaultError::TotpAlreadyOn)));
+        assert_eq!(vault, before);
+        assert!(vault.check_second_factor(&u, &codes[1], now).is_ok());
+    }
+
+    #[test]
+    fn a_code_works_only_once() {
+        let (mut vault, u) = Vault::create(PASS, KdfParams::TEST).unwrap();
+        let secret = totp::generate_secret();
+        let now = 1_800_000_000;
+        vault.enable_totp(&u, &secret, &totp::code(&secret, now), now).unwrap();
+        assert!(matches!(vault.check_second_factor(&u, &totp::code(&secret, now), now), Err(VaultError::WrongCode)));
+        let next = totp::code(&secret, now + 30);
+        assert!(vault.check_second_factor(&u, &next, now + 30).is_ok());
+        assert!(matches!(vault.check_second_factor(&u, &next, now + 30), Err(VaultError::WrongCode)));
+        assert!(vault.check_seal(&u).unwrap());
     }
 
     #[test]

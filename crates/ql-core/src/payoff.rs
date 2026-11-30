@@ -191,7 +191,7 @@ impl State {
         if bp <= 0 || !self.balance.is_positive() {
             return;
         }
-        let charge = div_half_up(self.balance.minor() as i128 * bp as i128, 120_000) as i64;
+        let charge = crate::money::saturate(div_half_up(self.balance.minor() as i128 * bp as i128, 120_000));
         if charge > 0 {
             self.balance += Money::from_minor(charge);
             self.interest += Money::from_minor(charge);
@@ -431,5 +431,38 @@ mod tests {
         assert!(plan.is_debt_free());
         assert!(plan.clears_completely());
         assert_eq!(plan.months_to_debt_free, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    fn debt(balance: i64, payment: i64, apr_basis_points: i32) -> Debt {
+        Debt {
+            name: "Card".into(),
+            current_balance_minor: balance,
+            minimum_payment_minor: payment,
+            apr_basis_points: Some(apr_basis_points),
+            ..Debt::default()
+        }
+    }
+
+    fn start() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+    }
+
+    #[test]
+    fn a_debt_whose_interest_beats_the_payment_is_unpayable_without_a_panic() {
+        let plan = project(&[debt(100_00, 1_00, 10_000)], start(), Money::ZERO, true);
+        assert_eq!(plan.projections[0].unpayable, Some(Unpayable::InterestExceedsPayment));
+        assert_eq!(plan.months_to_debt_free, None);
+    }
+
+    #[test]
+    fn a_balance_near_the_limit_does_not_panic() {
+        let debts = [debt(i64::MAX, 1_00, 99_999), debt(i64::MAX - 1, 1_00, 99_999)];
+        let plan = project(&debts, start(), Money::ZERO, true);
+        assert_eq!(plan.months_to_debt_free, None);
     }
 }

@@ -4,6 +4,24 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 1.1.3
+
+Security fixes from a code review.
+
+- The authenticator settings and recovery codes are sealed with the ledger's key. A vault file that was edited or swapped for an older copy is refused
+- Each authenticator code works once. After 3 wrong codes each try waits longer, and 10 wrong codes lock the ledger again
+- A new authenticator can only be set up after the current one is turned off with a code from it
+- Changing the passphrase needs the current passphrase, or the security key's PIN when it is forgotten, even after a key unlock
+- Removing a security key needs the passphrase
+- Changing the passphrase or removing a key changes the key that encrypts the ledger. Each key to keep is touched once. An old vault file, an old passphrase or a removed key can no longer open the ledger
+- Restore reads only the files chosen in its own dialogs, checks the ledger is open first and refuses oversized files before reading them
+- Backups are limited to 100,000 records per list while they are read, and amounts above one trillion dollars or rates above 1,000% are refused
+- Totals and the payoff plan no longer crash on extreme amounts or a debt whose interest is more than its payment
+- Fidelity imports are limited to 5 MB, and an unusual character in the download time no longer crashes the import
+- Price lookups use HTTPS only and never follow a redirect
+- The Windows security key code checks the version and every pointer Windows returns
+- The Windows build pins each GitHub Actions step to an exact commit
+
 ## 1.1.2
 
 Security fixes.

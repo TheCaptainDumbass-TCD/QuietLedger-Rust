@@ -12,6 +12,26 @@ use zeroize::Zeroizing;
 
 const TIMEOUT_MS: u32 = 30_000;
 
+/// Version 3 of the Windows security key service is the first that returns hmac-secret output.
+fn check_api_version() -> Result<(), FidoError> {
+    // SAFETY: takes no arguments and only reads the loaded library's version.
+    if unsafe { WebAuthNGetApiVersionNumber() } < WEBAUTHN_API_VERSION_3 {
+        return Err(FidoError::WindowsTooOld);
+    }
+    Ok(())
+}
+
+/// Copies bytes Windows returned, refusing a null pointer or an empty answer.
+///
+/// # Safety
+/// A non-null `ptr` must point at `len` readable bytes.
+unsafe fn copy_bytes(ptr: *const u8, len: u32) -> Result<Vec<u8>, FidoError> {
+    if ptr.is_null() || len == 0 {
+        return Err(FidoError::Other("Windows returned an empty answer from the key.".into()));
+    }
+    Ok(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+}
+
 fn map_error(e: windows::core::Error) -> FidoError {
     let name = unsafe { WebAuthNGetErrorName(e.code()).to_string() }.unwrap_or_default();
     match name.as_str() {
@@ -50,6 +70,7 @@ fn credential(id: &mut [u8]) -> WEBAUTHN_CREDENTIAL {
 /// Makes a new credential on the key the user touches. `exclude` holds the
 /// keys already added. Windows asks for the key's PIN itself, so `pin` is unused.
 pub fn enroll(exclude: &[&[u8]], _pin: Option<Zeroizing<String>>) -> Result<Vec<u8>, FidoError> {
+    check_api_version()?;
     let rp_id = HSTRING::from(RP_ID);
     let rp = WEBAUTHN_RP_ENTITY_INFORMATION {
         dwVersion: WEBAUTHN_RP_ENTITY_INFORMATION_CURRENT_VERSION,
@@ -94,21 +115,25 @@ pub fn enroll(exclude: &[&[u8]], _pin: Option<Zeroizing<String>>) -> Result<Vec<
         let hwnd: HWND = GetForegroundWindow();
         let made = WebAuthNAuthenticatorMakeCredential(hwnd, &rp, &user, &params, &client, Some(&opts)).map_err(map_error)?;
         let a = &*made;
-        let id = std::slice::from_raw_parts(a.pbCredentialId, a.cbCredentialId as usize).to_vec();
+        let id = copy_bytes(a.pbCredentialId, a.cbCredentialId);
         let mut hmac = false;
-        for i in 0..a.Extensions.cExtensions as usize {
-            let e = &*a.Extensions.pExtensions.add(i);
-            if e.pwszExtensionIdentifier.to_string().unwrap_or_default() == "hmac-secret"
-                && e.cbExtension as usize >= std::mem::size_of::<BOOL>()
-            {
-                hmac = (*(e.pvExtension as *const BOOL)).as_bool();
+        if !a.Extensions.pExtensions.is_null() {
+            for i in 0..a.Extensions.cExtensions as usize {
+                let e = &*a.Extensions.pExtensions.add(i);
+                if !e.pwszExtensionIdentifier.is_null()
+                    && e.pwszExtensionIdentifier.to_string().unwrap_or_default() == "hmac-secret"
+                    && !e.pvExtension.is_null()
+                    && e.cbExtension as usize >= std::mem::size_of::<BOOL>()
+                {
+                    hmac = (*(e.pvExtension as *const BOOL)).as_bool();
+                }
             }
         }
         WebAuthNFreeCredentialAttestation(Some(made));
         if !hmac {
             return Err(FidoError::NoHmacSecret);
         }
-        Ok(id)
+        id
     }
 }
 
@@ -119,6 +144,7 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
     if keys.is_empty() {
         return Err(FidoError::NotEnrolled);
     }
+    check_api_version()?;
     let mut ids: Vec<Vec<u8>> = keys.iter().map(|k| k.credential_id.to_vec()).collect();
     let mut salts: Vec<Zeroizing<[u8; 32]>> = keys.iter().map(|k| Zeroizing::new(k.salt)).collect();
     let mut salt_refs: Vec<WEBAUTHN_HMAC_SECRET_SALT> = salts
@@ -158,13 +184,13 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
             WebAuthNAuthenticatorGetAssertion(hwnd, PCWSTR(rp_id.as_ptr()), &client, Some(&opts)).map_err(map_error)?;
         let a = &*signed;
         let result = (|| {
-            if a.pHmacSecret.is_null() || (*a.pHmacSecret).cbFirst != 32 || (*a.pHmacSecret).pbFirst.is_null() {
+            if a.dwVersion < WEBAUTHN_ASSERTION_VERSION_3 || a.pHmacSecret.is_null() || (*a.pHmacSecret).cbFirst != 32 || (*a.pHmacSecret).pbFirst.is_null() {
                 return Err(FidoError::NoHmacSecret);
             }
             let h = &*a.pHmacSecret;
             let mut secret = Zeroizing::new([0u8; 32]);
             secret.copy_from_slice(std::slice::from_raw_parts(h.pbFirst, 32));
-            let credential_id = std::slice::from_raw_parts(a.Credential.pbId, a.Credential.cbId as usize).to_vec();
+            let credential_id = copy_bytes(a.Credential.pbId, a.Credential.cbId)?;
             if !keys.iter().any(|k| k.credential_id == credential_id.as_slice()) {
                 return Err(FidoError::NotEnrolled);
             }
@@ -172,5 +198,76 @@ pub fn output(keys: &[Enrolled<'_>]) -> Result<Output, FidoError> {
         })();
         WebAuthNFreeAssertion(signed);
         result
+    }
+}
+
+/// Checks the key's PIN, which Windows asks for in its own window, with a
+/// touch of an enrolled credential, and returns that credential. The key must
+/// report that it verified the user.
+pub fn verify_pin(keys: &[Enrolled<'_>], _pin: Option<Zeroizing<String>>) -> Result<Vec<u8>, FidoError> {
+    if keys.is_empty() {
+        return Err(FidoError::NotEnrolled);
+    }
+    check_api_version()?;
+    let mut ids: Vec<Vec<u8>> = keys.iter().map(|k| k.credential_id.to_vec()).collect();
+    let mut allowed: Vec<WEBAUTHN_CREDENTIAL> = ids.iter_mut().map(|id| credential(id)).collect();
+    let rp_id = HSTRING::from(RP_ID);
+    let mut json = client_json("webauthn.get");
+    let client = client_data(&mut json);
+    // SAFETY: every pointer in the options points at a local that outlives the call.
+    unsafe {
+        let mut opts: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS = std::mem::zeroed();
+        opts.dwVersion = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_CURRENT_VERSION;
+        opts.dwTimeoutMilliseconds = TIMEOUT_MS;
+        opts.CredentialList = WEBAUTHN_CREDENTIALS { cCredentials: allowed.len() as u32, pCredentials: allowed.as_mut_ptr() };
+        opts.dwAuthenticatorAttachment = WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM;
+        opts.dwUserVerificationRequirement = WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED;
+        let hwnd: HWND = GetForegroundWindow();
+        let signed =
+            WebAuthNAuthenticatorGetAssertion(hwnd, PCWSTR(rp_id.as_ptr()), &client, Some(&opts)).map_err(map_error)?;
+        let a = &*signed;
+        let result = (|| {
+            let data = copy_bytes(a.pbAuthenticatorData, a.cbAuthenticatorData)?;
+            if !user_verified(&data) {
+                return Err(FidoError::PinNotChecked);
+            }
+            let credential_id = copy_bytes(a.Credential.pbId, a.Credential.cbId)?;
+            if !keys.iter().any(|k| k.credential_id == credential_id.as_slice()) {
+                return Err(FidoError::NotEnrolled);
+            }
+            Ok(credential_id)
+        })();
+        WebAuthNFreeAssertion(signed);
+        result
+    }
+}
+
+/// The UV bit in the flags byte that follows the 32 byte RP ID hash.
+fn user_verified(authenticator_data: &[u8]) -> bool {
+    authenticator_data.get(32).is_some_and(|flags| flags & 0x04 != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_null_or_empty_answer_is_an_error() {
+        let data = [7u8; 4];
+        // SAFETY: null and empty are refused before reading; `data` holds 4 bytes.
+        unsafe {
+            assert!(copy_bytes(std::ptr::null(), 4).is_err());
+            assert!(copy_bytes(data.as_ptr(), 0).is_err());
+            assert_eq!(copy_bytes(data.as_ptr(), 4).unwrap(), data.to_vec());
+        }
+    }
+
+    #[test]
+    fn reads_the_user_verified_flag() {
+        let mut data = [0u8; 37];
+        assert!(!user_verified(&data));
+        data[32] = 0x05;
+        assert!(user_verified(&data));
+        assert!(!user_verified(&data[..32]));
     }
 }
