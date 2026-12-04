@@ -972,14 +972,15 @@ mod tests {
 
     #[test]
     fn out_of_range_kdf_settings_are_refused_before_deriving() {
+        let salt: [u8; 16] = random();
         for kdf in [
             KdfParams { memory_kib: u32::MAX, ..KdfParams::TEST },
             KdfParams { iterations: u32::MAX, ..KdfParams::TEST },
             KdfParams { parallelism: 1000, ..KdfParams::TEST },
         ] {
-            assert!(matches!(stretch("long enough passphrase", &[0u8; 16], kdf), Err(VaultError::Damaged(_))));
+            assert!(matches!(stretch("long enough passphrase", &salt, kdf), Err(VaultError::Damaged(_))));
         }
-        assert!(stretch("long enough passphrase", &[0u8; 16], KdfParams::TEST).is_ok());
+        assert!(stretch("long enough passphrase", &salt, KdfParams::TEST).is_ok());
     }
 
     #[test]
