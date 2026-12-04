@@ -35,7 +35,8 @@ use ql_core::payload::BackupFile;
 use rand::Rng;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::sha2::Sha256 as OaepSha256;
+use rsa::{PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -109,19 +110,19 @@ pub fn kind(bytes: &[u8]) -> Result<Kind, BackupError> {
 
 /// The server's RSA key pair, or just its public half.
 pub struct ServerKey {
-    private: RsaPrivateKey,
+    private: PrivateKey,
 }
 
 impl ServerKey {
     /// Reads a PEM private key in PKCS#8 or PKCS#1 form.
     pub fn from_pem(pem: &str) -> Result<ServerKey, BackupError> {
-        let private = RsaPrivateKey::from_pkcs8_pem(pem)
-            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
+        let private = PrivateKey::from_pkcs8_pem(pem)
+            .or_else(|_| PrivateKey::from_pkcs1_pem(pem))
             .map_err(|e| BackupError::BadKey(e.to_string()))?;
         Ok(ServerKey { private })
     }
 
-    pub fn public(&self) -> RsaPublicKey {
+    pub fn public(&self) -> PublicKey {
         self.private.to_public_key()
     }
 
@@ -131,7 +132,7 @@ impl ServerKey {
 }
 
 /// First eight bytes of SHA-256 over the DER public key, as the phone does.
-pub fn key_id(public: &RsaPublicKey) -> Result<[u8; KEY_ID_SIZE], BackupError> {
+pub fn key_id(public: &PublicKey) -> Result<[u8; KEY_ID_SIZE], BackupError> {
     let der = public
         .to_public_key_der()
         .map_err(|e| BackupError::BadKey(e.to_string()))?;
@@ -141,8 +142,8 @@ pub fn key_id(public: &RsaPublicKey) -> Result<[u8; KEY_ID_SIZE], BackupError> {
     Ok(id)
 }
 
-pub fn public_key_from_pem(pem: &str) -> Result<RsaPublicKey, BackupError> {
-    RsaPublicKey::from_public_key_pem(pem).map_err(|e| BackupError::BadKey(e.to_string()))
+pub fn public_key_from_pem(pem: &str) -> Result<PublicKey, BackupError> {
+    PublicKey::from_public_key_pem(pem).map_err(|e| BackupError::BadKey(e.to_string()))
 }
 
 fn derive_key(passphrase: &str, salt: &[u8], iterations: u32) -> Zeroizing<[u8; 32]> {
@@ -227,11 +228,11 @@ pub fn read_passphrase(bytes: &[u8], passphrase: &str) -> Result<Vec<u8>, Backup
 }
 
 /// Seals JSON for a server public key, in the phone's format 2.
-pub fn seal(json: &[u8], public: &RsaPublicKey) -> Result<Vec<u8>, BackupError> {
+pub fn seal(json: &[u8], public: &PublicKey) -> Result<Vec<u8>, BackupError> {
     let content_key = Zeroizing::new(random::<32>());
     let nonce: [u8; NONCE_SIZE] = random();
     let wrapped = public
-        .encrypt(&mut rand::rngs::OsRng, Oaep::new::<Sha256>(), content_key.as_ref())
+        .oaep_encrypt::<OaepSha256>(content_key.as_ref())
         .map_err(|e| BackupError::BadKey(e.to_string()))?;
     let mut header = Vec::new();
     header.extend_from_slice(MAGIC);
@@ -274,7 +275,7 @@ pub fn read_sealed(bytes: &[u8], key: &ServerKey) -> Result<Vec<u8>, BackupError
     }
     let content_key = Zeroizing::new(
         key.private
-            .decrypt(Oaep::new::<Sha256>(), &header[16..16 + wrapped_len])
+            .oaep_decrypt::<OaepSha256>(&header[16..16 + wrapped_len])
             .map_err(|_| BackupError::SealBroken)?,
     );
     if content_key.len() != 32 {
@@ -358,9 +359,8 @@ mod tests {
 
     #[test]
     fn sealed_round_trip_and_wrong_key() {
-        let mut rng = rand::rngs::OsRng;
-        let a = ServerKey { private: RsaPrivateKey::new(&mut rng, 2048).unwrap() };
-        let b = ServerKey { private: RsaPrivateKey::new(&mut rng, 2048).unwrap() };
+        let a = ServerKey { private: PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap() };
+        let b = ServerKey { private: PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap() };
         let sealed = seal(JSON, &a.public()).unwrap();
         assert_eq!(kind(&sealed).unwrap(), Kind::Sealed);
         assert_eq!(read_sealed(&sealed, &a).unwrap(), JSON);
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn open_uses_the_reader_for_each_kind() {
-        let key = ServerKey { private: RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap() };
+        let key = ServerKey { private: PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap() };
         let sealed = seal(JSON, &key.public()).unwrap();
         assert_eq!(open(&sealed, "", Some(&key)).unwrap(), JSON);
         assert!(matches!(open(&sealed, "correct horse battery", None), Err(BackupError::NeedsServerKey)));
@@ -391,7 +391,7 @@ mod tests {
     fn server_key_reads_pkcs8_and_pkcs1_pem() {
         use rsa::pkcs1::EncodeRsaPrivateKey;
         use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-        let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let private = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let id = key_id(&private.to_public_key()).unwrap();
         let pkcs8 = private.to_pkcs8_pem(LineEnding::LF).unwrap();
         let pkcs1 = private.to_pkcs1_pem(LineEnding::LF).unwrap();

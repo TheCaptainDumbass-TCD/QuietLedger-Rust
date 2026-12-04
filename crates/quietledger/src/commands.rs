@@ -259,11 +259,11 @@ fn session<'a>(state: &'a State<'_, AppState>) -> MutexGuard<'a, Session> {
 }
 
 fn now_millis() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 fn now_seconds() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 /// Runs `f` with the open store, or says the ledger is locked.
@@ -906,7 +906,7 @@ pub fn snapshot(state: State<'_, AppState>, extra_monthly_minor: Option<i64>) ->
     with_store(&state, |store| {
         let ledger = store.export(env!("CARGO_PKG_VERSION")).map_err(err)?;
         let extra = Money::from_minor(extra_monthly_minor.unwrap_or(0).max(0));
-        let cmp = payoff::compare(&ledger.debts, chrono::Local::now().date_naive(), extra);
+        let cmp = payoff::compare(&ledger.debts, jiff::ZonedDateTime::now().date(), extra);
         Ok(Snapshot {
             totals: TotalsView::of(&Totals::of(&ledger)),
             payoff: cmp.to_payload(now_millis()),
@@ -1145,7 +1145,7 @@ pub async fn export_backup(app: AppHandle, state: State<'_, AppState>, passphras
         return Err(format!("The passphrase must be at least {} characters.", ql_backup::MIN_PASSPHRASE_LENGTH));
     }
     let file = with_store(&state, |s| s.export(env!("CARGO_PKG_VERSION")).map_err(err))?;
-    let name = format!("quietledger-{}.{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), ql_backup::FILE_EXTENSION);
+    let name = format!("quietledger-{}.{}", jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S"), ql_backup::FILE_EXTENSION);
     let Some(path) = app
         .dialog()
         .file()
@@ -1187,8 +1187,8 @@ pub async fn pick_fidelity(app: AppHandle, state: State<'_, AppState>) -> CmdRes
     let parsed = ql_import::fidelity::parse(&text).map_err(err)?;
     let as_of = parsed
         .downloaded_at
-        .and_then(|d| d.and_local_timezone(chrono::Local).single())
-        .map(|d| d.timestamp_millis())
+        .and_then(|d| d.to_zoned_datetime(jiff::tz::TimeZone::system()).ok())
+        .map(|z| z.timestamp().as_millisecond())
         .unwrap_or_else(now_millis);
     let preview = FidelityPreview {
         accounts: parsed.accounts(),
@@ -1196,7 +1196,7 @@ pub async fn pick_fidelity(app: AppHandle, state: State<'_, AppState>) -> CmdRes
         cash_minor: parsed.cash_total().minor(),
         total_minor: parsed.total().minor(),
         skipped: parsed.skipped.iter().map(|s| format!("{}: {}", s.label, s.reason)).collect(),
-        downloaded_at: parsed.downloaded_at.map(|d| d.format("%b %-d, %Y %-I:%M %p").to_string()),
+        downloaded_at: parsed.downloaded_at.map(|d| d.strftime("%b %-d, %Y %-I:%M %p").to_string()),
     };
     *state.pending.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(Pending::Fidelity(parsed.to_holdings(as_of, now_millis())));
@@ -1388,7 +1388,7 @@ pub async fn refresh_holding_prices(state: State<'_, AppState>) -> CmdResult<Pri
     })
 }
 
-fn recovery_text(codes: &[String], made: chrono::NaiveDate) -> String {
+fn recovery_text(codes: &[String], made: jiff::civil::Date) -> String {
     let mut text = format!(
         "QuietLedger recovery codes\nMade {made}\n\nEach code works once in place of an authenticator code. With a security key added, a code also stands in for a lost key or a forgotten passphrase, never both.\nKeep this somewhere private, such as an encrypted note or a password manager.\n\n"
     );
@@ -1403,7 +1403,7 @@ fn recovery_text(codes: &[String], made: chrono::NaiveDate) -> String {
 #[tauri::command]
 pub fn copy_recovery_codes(app: AppHandle, codes: Vec<String>) -> CmdResult<()> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
-    app.clipboard().write_text(recovery_text(&codes, chrono::Local::now().date_naive())).map_err(err)
+    app.clipboard().write_text(recovery_text(&codes, jiff::ZonedDateTime::now().date())).map_err(err)
 }
 
 /// Saves the codes as a text file only the user can read, then reads it back.
@@ -1421,7 +1421,7 @@ pub async fn save_recovery_codes(app: AppHandle, codes: Vec<String>) -> CmdResul
         return Ok(None);
     };
     let path = path.into_path().map_err(err)?;
-    let text = recovery_text(&codes, chrono::Local::now().date_naive());
+    let text = recovery_text(&codes, jiff::ZonedDateTime::now().date());
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -1576,7 +1576,7 @@ mod tests {
     #[test]
     fn recovery_text_lists_every_code() {
         let codes = vec!["ABCD-EFGH".to_string(), "JKLM-NPQR".to_string()];
-        let text = recovery_text(&codes, chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap());
+        let text = recovery_text(&codes, jiff::civil::date(2026, 11, 28));
         assert!(text.starts_with("QuietLedger recovery codes\nMade 2026-11-28\n"));
         assert!(text.ends_with("\nABCD-EFGH\nJKLM-NPQR\n"));
     }

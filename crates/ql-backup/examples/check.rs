@@ -73,9 +73,9 @@ fn main() -> ExitCode {
         }
         // Our projection against the one the phone carried in the file.
         if let Some(phone) = &file.payoff {
-            let start = chrono::DateTime::from_timestamp_millis(phone.computed_at)
-                .map(|d| d.with_timezone(&chrono::Local).date_naive())
-                .unwrap_or_else(|| chrono::Local::now().date_naive());
+            let start = jiff::Timestamp::from_millisecond(phone.computed_at)
+                .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).date())
+                .unwrap_or_else(|_| jiff::ZonedDateTime::now().date());
             let ours = payoff::compare(&file.debts, start, ql_core::Money::ZERO).to_payload(phone.computed_at);
             if ours.with_rollover == phone.with_rollover && ours.without_rollover == phone.without_rollover {
                 println!("payoff plan matches the phone's");

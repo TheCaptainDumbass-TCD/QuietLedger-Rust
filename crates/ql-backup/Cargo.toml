@@ -14,11 +14,12 @@ aes-gcm = "0.10"
 flate2 = "1"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = { version = "0.8", features = ["min_const_gen"] }
-rsa = { version = "0.9", features = ["sha2", "pem"] }
+rsa = { version = "0.10", features = ["encoding", "getrandom"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 zeroize = "1"
 
 [dev-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+jiff = "1.1"

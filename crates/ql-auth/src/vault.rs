@@ -216,7 +216,15 @@ fn check_length(passphrase: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Above these the vault file is damaged or hostile, and deriving would hang or exhaust memory.
+const MAX_KDF_MEMORY_KIB: u32 = 4 * 1024 * 1024;
+const MAX_KDF_ITERATIONS: u32 = 64;
+const MAX_KDF_PARALLELISM: u32 = 16;
+
 fn stretch(passphrase: &str, salt: &[u8], kdf: KdfParams) -> Result<Key, VaultError> {
+    if kdf.memory_kib > MAX_KDF_MEMORY_KIB || kdf.iterations > MAX_KDF_ITERATIONS || kdf.parallelism > MAX_KDF_PARALLELISM {
+        return Err(VaultError::Damaged("the key derivation settings are out of range".into()));
+    }
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(32))
         .map_err(|e| VaultError::Damaged(e.to_string()))?;
     let mut out = Zeroizing::new([0u8; 32]);
@@ -960,6 +968,18 @@ mod tests {
         assert!(matches!(vault.check_second_factor(&u, &codes[0], now), Err(VaultError::WrongCode)));
         assert_eq!(vault.recovery_codes_left(), recovery::COUNT - 1);
         assert!(matches!(vault.unlock_with_recovery(PASS, &codes[1]), Err(VaultError::NoRecovery)), "with no key a code only replaces the authenticator");
+    }
+
+    #[test]
+    fn out_of_range_kdf_settings_are_refused_before_deriving() {
+        for kdf in [
+            KdfParams { memory_kib: u32::MAX, ..KdfParams::TEST },
+            KdfParams { iterations: u32::MAX, ..KdfParams::TEST },
+            KdfParams { parallelism: 1000, ..KdfParams::TEST },
+        ] {
+            assert!(matches!(stretch("long enough passphrase", &[0u8; 16], kdf), Err(VaultError::Damaged(_))));
+        }
+        assert!(stretch("long enough passphrase", &[0u8; 16], KdfParams::TEST).is_ok());
     }
 
     #[test]

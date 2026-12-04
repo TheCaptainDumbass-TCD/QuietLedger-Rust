@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{NaiveDate, NaiveDateTime};
+use jiff::civil::{Date, DateTime};
 use ql_core::payload::{Holding, HOLDING_QUANTITY_SCALE};
 use ql_core::Money;
 
@@ -70,7 +70,7 @@ pub struct Import {
     pub positions: Vec<Position>,
     pub skipped: Vec<Skipped>,
     /// From the footer, in Eastern time as Fidelity writes it.
-    pub downloaded_at: Option<NaiveDateTime>,
+    pub downloaded_at: Option<DateTime>,
 }
 
 impl Import {
@@ -204,14 +204,14 @@ pub fn parse(text: &str) -> Result<Import, FidelityError> {
 
 /// Reads "Date downloaded Sep-29-2026 10:21 p.m ET". Fidelity writes "p.m"
 /// with one period, which standard time parsers refuse, so this is by hand.
-pub fn downloaded_at(text: &str) -> Option<NaiveDateTime> {
+pub fn downloaded_at(text: &str) -> Option<DateTime> {
     let lower = text.to_lowercase();
     let start = lower.find("date downloaded")? + "date downloaded".len();
     let mut words = lower[start..].split_whitespace();
     let date = words.next()?;
     let time = words.next()?;
     let meridiem = words.next().unwrap_or("");
-    let date = NaiveDate::parse_from_str(date, "%b-%d-%Y").ok()?;
+    let date = Date::strptime("%b-%d-%Y", date).ok()?;
     let (hour, minute) = time.split_once(':')?;
     let mut hour: u32 = hour.parse().ok()?;
     // "10:21p.m" may arrive joined to its meridiem.
@@ -228,7 +228,7 @@ pub fn downloaded_at(text: &str) -> Option<NaiveDateTime> {
         Some('a' | 'p') => {}
         _ => return None,
     }
-    date.and_hms_opt(hour, minute, 0)
+    Some(date.at(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0))
 }
 
 #[cfg(test)]
@@ -310,10 +310,10 @@ mod tests {
 
     #[test]
     fn reads_the_download_time() {
-        assert_eq!(parsed().downloaded_at, NaiveDate::from_ymd_opt(2026, 10, 2).unwrap().and_hms_opt(20, 15, 0));
+        assert_eq!(parsed().downloaded_at, Some(jiff::civil::date(2026, 10, 2).at(20, 15, 0, 0)));
         assert_eq!(
             downloaded_at("Date downloaded Sep-29-2026 12:05 a.m ET"),
-            NaiveDate::from_ymd_opt(2026, 9, 29).unwrap().and_hms_opt(0, 5, 0)
+            Some(jiff::civil::date(2026, 9, 29).at(0, 5, 0, 0))
         );
         assert_eq!(downloaded_at("Date downloaded Sep-29-2026 13:05 p.m"), None);
     }

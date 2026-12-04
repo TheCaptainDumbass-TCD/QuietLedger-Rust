@@ -47,7 +47,7 @@ fn key_pragma(key: &[u8; 32]) -> Zeroizing<String> {
 }
 
 fn now_millis() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 impl Store {
@@ -264,7 +264,7 @@ impl Store {
     pub fn export(&self, app_version: &str) -> Result<BackupFile> {
         let debts: Vec<Debt> = self.list()?;
         let now = now_millis();
-        let today = chrono::Local::now().date_naive();
+        let today = jiff::ZonedDateTime::now().date();
         let payoff = payoff::compare(&debts, today, Money::ZERO).to_payload(now);
         Ok(BackupFile {
             schema: SCHEMA_VERSION,

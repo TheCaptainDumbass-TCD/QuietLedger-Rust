@@ -5,7 +5,7 @@
 //! never clearing instead of poisoning the totals. Rollover of cleared
 //! payments is off unless asked for.
 
-use chrono::{Months, NaiveDate};
+use jiff::civil::Date;
 
 use crate::money::{div_half_up, Money};
 use crate::payload::{self, Debt};
@@ -42,7 +42,7 @@ pub struct Projection {
     pub debt: Debt,
     pub payoff_order: Option<i32>,
     pub months_to_payoff: Option<i32>,
-    pub payoff_date: Option<NaiveDate>,
+    pub payoff_date: Option<Date>,
     pub total_paid: Money,
     pub interest_paid: Money,
     pub unpayable: Option<Unpayable>,
@@ -69,7 +69,7 @@ impl Projection {
 pub struct Plan {
     pub projections: Vec<Projection>,
     pub months_to_debt_free: Option<i32>,
-    pub debt_free_date: Option<NaiveDate>,
+    pub debt_free_date: Option<Date>,
     pub total_paid: Money,
     pub total_interest: Money,
     pub starting_monthly_outlay: Money,
@@ -208,8 +208,8 @@ impl State {
     }
 }
 
-fn add_months(start: NaiveDate, months: i32) -> Option<NaiveDate> {
-    start.checked_add_months(Months::new(months as u32))
+fn add_months(start: Date, months: i32) -> Option<Date> {
+    start.checked_add(jiff::Span::new().months(months)).ok()
 }
 
 fn months_on_own_payment(debt: &Debt) -> Option<i32> {
@@ -232,7 +232,7 @@ fn months_on_own_payment(debt: &Debt) -> Option<i32> {
 }
 
 /// Projects open debts with a balance. Smallest balance is targeted first.
-pub fn project(debts: &[Debt], start: NaiveDate, extra: Money, rollover: bool) -> Plan {
+pub fn project(debts: &[Debt], start: Date, extra: Money, rollover: bool) -> Plan {
     let mut eligible: Vec<&Debt> = debts
         .iter()
         .filter(|d| d.is_open() && d.balance().is_positive())
@@ -333,7 +333,7 @@ pub fn project(debts: &[Debt], start: NaiveDate, extra: Money, rollover: bool) -
     }
 }
 
-pub fn compare(debts: &[Debt], start: NaiveDate, extra: Money) -> Comparison {
+pub fn compare(debts: &[Debt], start: Date, extra: Money) -> Comparison {
     Comparison {
         snowball: project(debts, start, extra, true),
         without_rollover: project(debts, start, extra, false),
@@ -354,8 +354,8 @@ mod tests {
         }
     }
 
-    fn jan1() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 1, 31).unwrap()
+    fn jan1() -> Date {
+        jiff::civil::date(2026, 1, 31)
     }
 
     #[test]
@@ -364,10 +364,10 @@ mod tests {
         assert_eq!(plan.months_to_debt_free, Some(4));
         assert_eq!(plan.total_paid, Money::from_minor(1_000_00));
         // Calendar months, clamped at the end of a short month.
-        assert_eq!(plan.debt_free_date, NaiveDate::from_ymd_opt(2026, 5, 31));
-        assert_eq!(plan.projections[0].payoff_date, NaiveDate::from_ymd_opt(2026, 5, 31));
+        assert_eq!(plan.debt_free_date, Some(jiff::civil::date(2026, 5, 31)));
+        assert_eq!(plan.projections[0].payoff_date, Some(jiff::civil::date(2026, 5, 31)));
         let one = project(&[debt("A", 100_00, 100_00, None)], jan1(), Money::ZERO, false);
-        assert_eq!(one.debt_free_date, NaiveDate::from_ymd_opt(2026, 2, 28));
+        assert_eq!(one.debt_free_date, Some(jiff::civil::date(2026, 2, 28)));
     }
 
     #[test]
@@ -448,8 +448,8 @@ mod limit_tests {
         }
     }
 
-    fn start() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+    fn start() -> Date {
+        jiff::civil::date(2026, 1, 1)
     }
 
     #[test]

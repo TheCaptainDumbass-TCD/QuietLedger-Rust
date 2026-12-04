@@ -4,6 +4,16 @@ QuietLedger follows semantic versioning. Versions below 1.0.0 are pre-release bu
 
 ## Unreleased
 
+## 1.1.6
+
+Security update.
+
+- Sealed backups use rsa 0.10, which fixes the Marvin timing attack RUSTSEC-2023-0071. Backups are read and written the same way as before
+- sha2 is updated to 0.11.3, since 0.11.2 was withdrawn from crates.io
+- A vault file with key derivation settings far above normal is refused as damaged, instead of trying to use them
+- Dates and times now use jiff instead of chrono, which is no longer maintained
+- A cargo-deny policy checks crate sources, licenses and advisories
+
 ## 1.1.5
 
 With a security key added, the passphrase alone no longer opens the ledger.

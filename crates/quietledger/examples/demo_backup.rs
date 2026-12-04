@@ -4,14 +4,13 @@
 
 #![allow(clippy::inconsistent_digit_grouping)]
 
-use chrono::{NaiveDate, TimeZone, Utc};
 use ql_core::payload::*;
 use ql_store::Store;
 
 const PASSPHRASE: &str = "quietledger-demo";
 
-fn day(y: i32, m: u32, d: u32) -> i64 {
-    Utc.from_utc_datetime(&NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(17, 0, 0).unwrap()).timestamp_millis()
+fn day(y: i16, m: i8, d: i8) -> i64 {
+    jiff::civil::date(y, m, d).at(17, 0, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).unwrap().timestamp().as_millisecond()
 }
 
 fn debt(name: &str, category: &str, balance: i64, minimum: i64, scheduled: i64, apr_bp: i32, due: i32) -> Debt {
@@ -118,7 +117,7 @@ fn main() {
 
     let csv = include_str!("../../ql-import/tests/fixtures/fidelity_positions.csv");
     let positions = ql_import::fidelity::parse(csv).expect("fixture");
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     store.replace_holdings(&positions.to_holdings(now, now)).expect("holdings");
 
     let file = store.export(env!("CARGO_PKG_VERSION")).expect("export");
