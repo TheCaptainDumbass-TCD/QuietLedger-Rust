@@ -126,6 +126,10 @@ cargo run -p quietledger --example demo_backup -- samples/demo-ledger.qlbk
 cargo test --workspace
 ```
 
+## How this project is made
+
+QuietLedger is designed and maintained by Dennis Ayotte. He decides what it does and how it works, tests every build on his own homelab and approves every change before it is published. Devin, an AI software engineer from Cognition, assists with development, testing, screenshots and opening requests.
+
 ## License
 
 GPL-3.0-or-later. Copyright (C) 2026 Dennis Ayotte.
