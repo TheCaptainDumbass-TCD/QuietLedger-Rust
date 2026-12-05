@@ -289,7 +289,7 @@ fn with_vault<T>(
     }
 }
 
-const SOURCE_URL: &str = "https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust";
+const SOURCE_URL: &str = "https://github.com/TheCaptainDumbass-TCD/QuietLedger";
 const WEBSITE_URL: &str = "https://thecaptaindumbass.com/quietledger/";
 
 #[derive(Serialize)]

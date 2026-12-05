@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: QuietLedger
 Upstream-Contact: Dennis Ayotte <dennis@thecaptaindumbass.com>
-Source: https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust
+Source: https://github.com/TheCaptainDumbass-TCD/QuietLedger
 
 Files: *
 Copyright: 2026 Dennis Ayotte <dennis@thecaptaindumbass.com>

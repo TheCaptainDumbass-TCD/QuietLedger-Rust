@@ -21,7 +21,7 @@
     </ul>
   </description>
   <launchable type="desktop-id">quietledger.desktop</launchable>
-  <url type="homepage">https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust</url>
+  <url type="homepage">https://github.com/TheCaptainDumbass-TCD/QuietLedger</url>
   <categories>
     <category>Office</category>
     <category>Finance</category>

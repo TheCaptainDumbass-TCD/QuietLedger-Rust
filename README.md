@@ -12,7 +12,7 @@ QuietLedger is provided as is, without warranty, under the GPL. Keep your own ba
 
 ## Install
 
-Download the files from the [1.1.0 release](https://github.com/TheCaptainDumbass-TCD/QuietLedger-Rust/releases/tag/v1.1.0). `SHA256SUMS` lists the SHA-256 of every file. If a file does not match, do not install it.
+Download the files from the [1.1.0 release](https://github.com/TheCaptainDumbass-TCD/QuietLedger/releases/tag/v1.1.0). `SHA256SUMS` lists the SHA-256 of every file. If a file does not match, do not install it.
 
 ### Debian and Ubuntu
 
